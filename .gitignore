@@ -76,3 +76,4 @@ Thumbs.db
 !docs/**/*.md
 !docs/*.md
 !HANDOFF.md
+graphify-out/
