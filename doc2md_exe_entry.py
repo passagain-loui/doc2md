@@ -39,6 +39,29 @@ def main() -> int:
     return 0
 
 
+def report_fatal(exc: Exception, argv: list) -> None:
+    """Last resort: show a dialog, except for `doc2md mcp`, which is a server and never opens a window."""
+    import traceback
+
+    traceback.print_exc(file=sys.stderr)
+    if "mcp" in argv[1:]:
+        print(f"FATAL ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
+    try:
+        from PyQt6.QtWidgets import QApplication, QMessageBox
+
+        qt_app = QApplication.instance() or QApplication([])
+        QMessageBox.critical(
+            None,
+            "doc2md - Startup Error",
+            f"doc2md could not start:\n\n{type(exc).__name__}: {exc}",
+        )
+        del qt_app
+    except Exception:
+        print(f"FATAL ERROR: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+
 if __name__ == "__main__":
     multiprocessing.freeze_support()
     try:
@@ -46,19 +69,4 @@ if __name__ == "__main__":
     except SystemExit:
         raise
     except Exception as exc:  # pragma: no cover - last-resort dialog
-        import traceback
-
-        traceback.print_exc(file=sys.stderr)
-        try:
-            from PyQt6.QtWidgets import QApplication, QMessageBox
-
-            qt_app = QApplication.instance() or QApplication([])
-            QMessageBox.critical(
-                None,
-                "doc2md - Startup Error",
-                f"doc2md could not start:\n\n{type(exc).__name__}: {exc}",
-            )
-            del qt_app
-        except Exception:
-            print(f"FATAL ERROR: {exc}", file=sys.stderr)
-        sys.exit(1)
+        report_fatal(exc, sys.argv)

@@ -13,6 +13,10 @@
   `password-protected`, `timeout` after 300 s, `internal`); the raw error goes
   to stderr only. Nothing is written to disk, no network, no window, OCR is
   never installed. stdout carries protocol lines only.
+- The OCR `warning` is a fixed Thai sentence by category (no reader for images,
+  OCR switched off, no text found, other); the engine's own text goes to stderr.
+  `doc2md.exe mcp` never opens an error window at start-up: it writes to stderr
+  and exits with code 1.
 
 ## [1.5.7] (2026-11-09) - A FLAGGED TABLE ROW NO LONGER LOSES ITS DUPLICATE PROTECTION
 

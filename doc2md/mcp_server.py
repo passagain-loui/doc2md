@@ -31,6 +31,22 @@ _MSG_INTERNAL = "แปลงไฟล์ไม่สำเร็จ"
 
 _PASSWORD = re.compile(r"password|encrypt", re.I)
 
+_WARN_NO_OCR = "ไฟล์นี้เป็นภาพหรือสแกน แต่เครื่องนี้ยังไม่มีตัวอ่านข้อความจากภาพ (Tesseract) จึงอ่านเนื้อหาไม่ได้"
+_WARN_OCR_OFF = "ไฟล์นี้เป็นภาพหรือสแกน และ doc2md ปิดการอ่านข้อความจากภาพไว้ จึงอ่านเนื้อหาไม่ได้"
+_WARN_OCR_EMPTY = "อ่านข้อความจากภาพแล้ว แต่ไม่พบข้อความที่อ่านได้"
+_WARN_OTHER = "ข้อความที่ได้อาจไม่ครบหรือไม่ตรงกับเอกสาร ควรเปิดไฟล์จริงตรวจอีกครั้ง"
+
+
+def _thai_warning(engine_text: str) -> str:
+    """Fixed Thai text by category; the engine's own words can hold a path."""
+    if engine_text.startswith("OCR unavailable"):
+        return _WARN_NO_OCR
+    if engine_text.startswith("OCR disabled"):
+        return _WARN_OCR_OFF
+    if engine_text.startswith("OCR completed but no readable text"):
+        return _WARN_OCR_EMPTY
+    return _WARN_OTHER
+
 _TOOL = {
     "name": "convert_file",
     "description": "Convert one document (PDF, Word, Excel, PowerPoint, HTML, e-mail, image, text) to Markdown.",
@@ -104,7 +120,9 @@ def convert_tool(arguments: dict) -> tuple[bool, dict]:
             return _error("timeout", _MSG_TIMEOUT)
         if result.kind in ("unknown", "media") or "No engine registered" in raw:
             return _error("unsupported-type", _MSG_UNSUPPORTED)
-        if _PASSWORD.search(raw):
+        # The raw text starts with the path; a file named password-list.xlsx must not match.
+        words = raw.replace(str(path), "").replace(source, "").replace(path.name, "")
+        if _PASSWORD.search(words):
             return _error("password-protected", _MSG_PASSWORD)
         return _error("internal", _MSG_INTERNAL)
 
@@ -117,7 +135,8 @@ def convert_tool(arguments: dict) -> tuple[bool, dict]:
         "truncated": len(markdown) > MAX_MARKDOWN_CHARS,
     }
     if result.warning:
-        payload["warning"] = " ".join(result.warning.split())[:300]
+        print(f"convert_file warning: {result.warning}", file=sys.stderr)
+        payload["warning"] = _thai_warning(result.warning)
     return False, payload
 
 

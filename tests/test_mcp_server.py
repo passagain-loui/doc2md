@@ -296,3 +296,96 @@ def test_child_process_speaks_json_only_and_exits_zero(tmp_path):
     answers = [json.loads(line) for line in done.stdout.decode("utf-8").splitlines()]
     assert [a["id"] for a in answers] == [1, 2]
     assert "ข้อความภาษาไทย" in json.loads(answers[1]["result"]["content"][0]["text"])["markdown"]
+
+
+def _fail_with(monkeypatch, tmp_path, name, error):
+    f = tmp_path / name
+    f.write_bytes(b"x")
+    _Failing.error = error.replace("{p}", str(f))
+    monkeypatch.setattr(mcp_server, "Converter", _Failing)
+    return call({"files": [str(f)]})
+
+
+def test_a_password_word_in_the_file_name_is_not_a_password_error(tmp_path, monkeypatch):
+    _, payload = _fail_with(monkeypatch, tmp_path, "password-list.xlsx", "{p}: boom")
+    assert payload["error"]["code"] == "internal"
+
+
+def test_a_real_password_error_is_still_recognised_with_such_a_name(tmp_path, monkeypatch):
+    _, payload = _fail_with(
+        monkeypatch, tmp_path, "password-list.xlsx",
+        "{p}: Password-protected file cannot be converted",
+    )
+    assert payload["error"]["code"] == "password-protected"
+
+
+_NO_OCR = "ไฟล์นี้เป็นภาพหรือสแกน แต่เครื่องนี้ยังไม่มีตัวอ่านข้อความจากภาพ (Tesseract) จึงอ่านเนื้อหาไม่ได้"
+_OCR_OFF = "ไฟล์นี้เป็นภาพหรือสแกน และ doc2md ปิดการอ่านข้อความจากภาพไว้ จึงอ่านเนื้อหาไม่ได้"
+_OCR_EMPTY = "อ่านข้อความจากภาพแล้ว แต่ไม่พบข้อความที่อ่านได้"
+_OTHER = "ข้อความที่ได้อาจไม่ครบหรือไม่ตรงกับเอกสาร ควรเปิดไฟล์จริงตรวจอีกครั้ง"
+
+
+@pytest.mark.parametrize(
+    "engine_text, thai",
+    [
+        ("OCR unavailable: tesseract missing at C:/secret/tesseract.exe", _NO_OCR),
+        ("OCR disabled: No extractable text found on 2 page(s); OCR is switched off. C:/secret", _OCR_OFF),
+        ("OCR completed but no readable text was found in the scanned PDF.", _OCR_EMPTY),
+        ("OCR completed but no readable text was found in the image.", _OCR_EMPTY),
+        ("OCR failed on all 3 page(s). C:/secret/a.pdf", _OTHER),
+    ],
+)
+def test_warning_is_fixed_thai_by_category(tmp_path, monkeypatch, capsys, engine_text, thai):
+    class Warned:
+        def __init__(self, **kw):
+            pass
+
+        def convert_file(self, path):
+            return ConversionResult(source=Path(path), success=True, markdown="x", kind="pdf", warning=engine_text)
+
+    f = tmp_path / "a.pdf"
+    f.write_bytes(b"%PDF-1.4")
+    monkeypatch.setattr(mcp_server, "Converter", Warned)
+    _, payload = call({"files": [str(f)]})
+    assert payload["warning"] == thai
+    assert engine_text in capsys.readouterr().err
+
+
+def test_exe_entry_never_opens_a_window_for_the_mcp_server(monkeypatch, capsys):
+    sys.path.insert(0, str(ROOT))
+    try:
+        import doc2md_exe_entry
+    finally:
+        sys.path.remove(str(ROOT))
+    opened = []
+    fake = types.ModuleType("PyQt6.QtWidgets")
+    fake.QApplication = lambda *a, **k: opened.append("app")
+    fake.QMessageBox = types.SimpleNamespace(critical=lambda *a, **k: opened.append("box"))
+    monkeypatch.setitem(sys.modules, "PyQt6", types.ModuleType("PyQt6"))
+    monkeypatch.setitem(sys.modules, "PyQt6.QtWidgets", fake)
+    with pytest.raises(SystemExit) as stop:
+        doc2md_exe_entry.report_fatal(RuntimeError("start-up broke"), ["doc2md.exe", "mcp"])
+    assert stop.value.code == 1
+    assert opened == []
+    assert "start-up broke" in capsys.readouterr().err
+
+
+def test_child_process_reads_a_pdf_through_the_worker_process(tmp_path):
+    pymupdf = pytest.importorskip("pymupdf")
+    pdf = tmp_path / "small.pdf"
+    doc = pymupdf.open()
+    doc.new_page().insert_text((72, 72), "Hello doc2md worker")
+    doc.save(str(pdf))
+    doc.close()
+    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": "convert_file", "arguments": {"files": [str(pdf)]}}}
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8", "USERPROFILE": str(tmp_path), "HOME": str(tmp_path)}
+    done = subprocess.run(
+        [sys.executable, "-m", "doc2md", "mcp"], input=json.dumps(request).encode() + b"\n",
+        capture_output=True, timeout=240, cwd=ROOT, env=env,
+    )
+    assert done.returncode == 0, done.stderr.decode("utf-8", "replace")
+    answers = [json.loads(line) for line in done.stdout.decode("utf-8").splitlines()]
+    assert len(answers) == 1 and answers[0]["result"]["isError"] is False
+    payload = json.loads(answers[0]["result"]["content"][0]["text"])
+    assert payload["kind"] == "pdf" and "Hello doc2md worker" in payload["markdown"]

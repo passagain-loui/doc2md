@@ -19,7 +19,7 @@ the tool does) and CLAUDE.md (the release pipeline rules).
 | Working tree | Clean. The stray unrelated "Mediplex AI Sandbox" folder (a separate git repo that had ended up sitting inside this working directory, not part of doc2md) has been deleted |
 | Regression samples | `D:\AI\OpenCode\doc2md-samples\`, outside git and confidential (copy privately only). 9 approved references, all from v1.5.7 output (run `20261109-172352`) |
 | Gate | `tools/verify.ps1` passed (EXIT_CODE 0) for 1.5.7 on 2026-11-09 |
-| 1.6.0 state | `doc2md mcp` added (`doc2md/mcp_server.py`, `tests/test_mcp_server.py`), committed on `feat/mcp`. Not built, not pushed. The gate (`tools/verify.ps1`) is still to be run by the lead; only the focused tests were run |
+| 1.6.0 state | `doc2md mcp` added (`doc2md/mcp_server.py`, `tests/test_mcp_server.py`; small edit in `doc2md_exe_entry.py`), on `feat/mcp`, not pushed, not built. Gate: `tools/verify.ps1` passed (EXIT_CODE 0) on 2026-11-30 with the system Python for the first commit; the lead must run it again after the review-fix commit. The joint check with LocalCore's Rust client passed on made-up DOCX, XLSX and PDF files. The `.venv` lacks `xlrd` and `olefile` (one unrelated test fails there); use the system Python beyond the focused tests |
 | Installer | built 2026-11-09 from the gated 1.5.7 tree: `dist/doc2md_Setup_v1.5.7.exe` (100 MB), `dist/doc2md.exe` (139 MB), `dist/doc2md/` - git-ignored, rebuild with `python build.py` on another machine |
 | Tesseract | 5.4.0 as of 2026-10-21 (see section 2 step 5 for where it lives); not re-checked this session |
 
