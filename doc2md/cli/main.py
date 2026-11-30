@@ -616,5 +616,13 @@ def bridge_command(
         raise typer.Exit(code=1)
 
 
+@app.command("mcp")
+def mcp_command() -> None:
+    """Run a small MCP server on stdin/stdout (one tool: convert_file)."""
+    from doc2md.mcp_server import main as serve_main
+
+    raise typer.Exit(code=serve_main())
+
+
 if __name__ == "__main__":
     app()

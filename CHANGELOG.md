@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.6.0] (2026-11-30) - doc2md CAN BE READ BY ANOTHER PROGRAM OVER MCP
+
+### Added
+
+- **`doc2md mcp`**: a small MCP server on stdin/stdout (JSON-RPC 2.0, one JSON
+  object per line) with one read tool, `convert_file`. It converts one file
+  with the owner's `doc2md.toml` settings and returns the Markdown (cut at
+  500,000 characters at a line end), the file kind, the full length and any
+  OCR warning. Failures carry a short Thai message and a code
+  (`invalid-argument`, `file-not-found`, `unsupported-type`,
+  `password-protected`, `timeout` after 300 s, `internal`); the raw error goes
+  to stderr only. Nothing is written to disk, no network, no window, OCR is
+  never installed. stdout carries protocol lines only.
+
 ## [1.5.7] (2026-11-09) - A FLAGGED TABLE ROW NO LONGER LOSES ITS DUPLICATE PROTECTION
 
 ### Fixed

@@ -147,6 +147,18 @@ python -m doc2md convert "C:/docs" --output-policy converted-folder
 python -m doc2md convert report.pdf --report report-quality.json
 ```
 
+Let another program read a file (MCP, since 1.6.0):
+
+```
+python -m doc2md mcp
+```
+
+A small MCP server on stdin/stdout, one JSON-RPC message per line, with one
+read tool, `convert_file`, that converts a single file and returns the
+Markdown (at most 500,000 characters), its kind and any OCR warning. It uses
+your `doc2md.toml`, writes nothing to disk and uses no network. It ends when
+stdin closes.
+
 Hand a batch to a downstream tool:
 
 ```

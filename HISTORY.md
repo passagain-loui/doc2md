@@ -1,5 +1,18 @@
 # History
 
+## [1.6.0] - 2026-11-30 - An MCP server so LocalCore can ask doc2md to read a file
+
+LocalCore (a separate program of the same owner) will attach files through
+doc2md. Decision: a sub-command of the existing program (`doc2md mcp`), not a
+second exe, standard library only. One read tool, `convert_file`, one file per
+call. The call deadline (300 s) uses the converter's own `cancel_event`, so a
+scanned PDF in OCR is stopped properly; the raw error text (which can hold a
+path) is written to stderr and the caller gets a fixed Thai sentence. stdout is
+protocol only: the binary streams are taken first and `sys.stdout` is pointed
+at stderr. A password-protected file is recognised from the engines' own error
+text ("password" / "encrypt"). Not built, not pushed; the gate is run by the
+lead.
+
 ## [1.5.7] - 2026-11-09 - A detailed bug hunt, two fixes, several leads for next time
 
 Asked for a detailed bug check. Rather than re-run the existing gate and call
