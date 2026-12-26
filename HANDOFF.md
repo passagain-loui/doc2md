@@ -15,8 +15,8 @@ the tool does) and CLAUDE.md (the release pipeline rules).
 | Version | 1.7.0 on branch `feat/mcp`, on top of 1.6.0 (`doc2md mcp`). Merged into `main` and pushed on 2026-12-26 at the owner's request |
 | Remote | `origin` = https://github.com/passagain-loui/doc2md.git. `main` holds 1.7.0; `feat/mcp` holds the same commits |
 | Not part of this work | `CLAUDE.md` (modified) and `skills-lock.json` (untracked) in the working tree belong to the owner: leave them out of a doc2md commit unless told otherwise |
-| Gate | `tools/verify.ps1` passed (EXIT_CODE 0, 1,770 tests collected) for 1.7.0 on 2026-12-26, run with the system Python |
-| Installer | 1.7.0 is not built yet; `dist/doc2md_Setup_v1.6.0.exe` is the newest one. Rebuild with `python build.py` |
+| Gate | `tools/verify.ps1` passed (EXIT_CODE 0, 1,770 tests collected) for 1.7.0 on 2026-12-26, run with the system Python. GitHub CI green on 3.11-3.13 (run 51975166743) |
+| Installer | built 2026-12-26 from `f940edc`: `dist/doc2md_Setup_v1.7.0.exe` (104,455,131 bytes, SHA-256 `619494bba10ba16eedd148ae09b44a89b30bb97e46d648aec1d55b908cc1b37e`), `dist/doc2md.exe` (145 MB), `dist/doc2md/`. All git-ignored; rebuild with `python build.py`. Checked hidden: both programs converted made-up Word, Excel, PowerPoint and scanned PDF files, the folder build also answered as the MCP server and opened its window. The installer has not been run: the owner installs it |
 | Regression samples | `D:\AI\OpenCode\doc2md-samples\`, outside git and confidential (copy privately only). **Not on this PC**, so `tools/regress.py` was not run for 1.6.0 or 1.7.0. 9 approved references, all from 1.5.7 output |
 | Tesseract | `C:\Program Files\Tesseract-OCR`, with Thai and English data |
 
