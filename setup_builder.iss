@@ -1,5 +1,7 @@
 ﻿[Setup]
 AppName=doc2md
+; Inno's default id is the AppName, so installs made so far have this one.
+AppId=doc2md
 AppVersion={#Version}
 VersionInfoVersion={#Version}
 AppPublisher=Claude Code
@@ -18,6 +20,10 @@ ShowLanguageDialog=no
 UninstallDisplayName=doc2md {#Version}
 CloseApplications=yes
 RestartApplications=yes
+
+[InstallDelete]
+; Libraries of the previous version must not stay beside the new ones.
+Type: filesandordirs; Name: "{app}\_internal"
 
 [Files]
 ; The installer ships the FOLDER build, not the single-file one. A --onefile
@@ -50,7 +56,7 @@ begin
     // /F = Force termination
     // /IM = Image name (executable filename)
     // /T = Terminate entire process tree (children included)
-    Exec('taskkill.exe', '/F /IM doc2md.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM doc2md.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 
     // Small delay to ensure processes are fully terminated
     Sleep(500);

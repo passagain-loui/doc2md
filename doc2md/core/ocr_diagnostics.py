@@ -220,8 +220,14 @@ def _build_message(diag: OcrDiagnostics) -> tuple[str, list[str]]:
             message = "อ่านได้เฉพาะภาษาอังกฤษ (พบ Tesseract แต่ไม่มี Thai language data)"
         else:
             message = "อ่านได้เฉพาะภาษาอังกฤษ"
+    elif diag.active_backend == "tesseract" and diag.thai_ready:
+        message = "อ่านได้เฉพาะภาษาไทย (พบ Tesseract แต่ไม่มี English language data)"
+    elif diag.active_backend == "tesseract":
+        message = "พบ Tesseract แต่ไม่มี language data ของภาษาไทยและอังกฤษ"
     elif diag.active_backend == "rapidocr":
         message = "มี OCR backend (RapidOCR) แต่ยังไม่ได้ตรวจสอบการรองรับภาษาไทยโดยเฉพาะ"
+    elif diag.rapidocr_installed and diag.rapidocr_initializes is None:
+        message = "พบ RapidOCR แต่ยังไม่ได้ทดสอบว่าใช้งานได้"
     else:
         message = "ยังไม่มี OCR backend"
 

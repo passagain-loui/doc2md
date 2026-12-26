@@ -536,7 +536,7 @@ def test_stylesheet_styles_the_review_widgets(qapp):
 def test_quality_detail_sits_on_its_own_line_under_the_toolbar(window):
     from PyQt6.QtWidgets import QHBoxLayout
 
-    toolbar = window.quality_badge.parentWidget().layout().itemAt(1).layout()
+    toolbar = window.quality_badge.parentWidget().layout().itemAt(0).layout()
     assert isinstance(toolbar, QHBoxLayout)
     members = [toolbar.itemAt(i).widget() for i in range(toolbar.count())]
     assert window.quality_detail not in members

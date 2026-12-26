@@ -42,7 +42,7 @@ class ReviewLine:
 
 def encode(line: str, confidence: float) -> str:
     """*line* with its review marker appended (used by OCR engines)."""
-    return f"{line.rstrip()}{REVIEW_OPEN}{round(confidence)}{REVIEW_CLOSE}"
+    return f"{line.rstrip()}{REVIEW_OPEN}{round(min(max(confidence, 0), 100))}{REVIEW_CLOSE}"
 
 
 def count_marked(text: str) -> int:

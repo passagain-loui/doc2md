@@ -52,6 +52,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from doc2md.core.presets import PRESETS  # noqa: E402 - needs the path above
+
 DEFAULT_SAMPLES = REPO_ROOT.parent / "doc2md-samples"
 GOLDEN_DIR = ".golden"
 RUNS_DIR = ".runs"
@@ -243,8 +245,12 @@ def run(
 ) -> tuple[Path, list[Verdict]]:
     convert = convert or _convert
     rels = discover(samples, only)
-    run_dir = samples / RUNS_DIR / time.strftime("%Y%m%d-%H%M%S")
-    run_dir.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    run_dir, number = samples / RUNS_DIR / stamp, 1
+    while run_dir.exists():  # another run started in the same second
+        number += 1
+        run_dir = samples / RUNS_DIR / f"{stamp}-{number}"
+    run_dir.mkdir(parents=True)
     verdicts = []
 
     for index, rel in enumerate(rels, 1):
@@ -255,6 +261,8 @@ def run(
         except Exception as exc:  # a crash in one file must not stop the run
             markdown, meta = "", {"status": "Error", "error": f"{type(exc).__name__}: {exc}"}
 
+        # Reading the approved file back turns every line end into "\n".
+        markdown = markdown.replace("\r\n", "\n").replace("\r", "\n")
         base = run_dir / rel
         current_md = base.with_name(base.name + ".md")
         _write(current_md, markdown)
@@ -298,7 +306,7 @@ def render_report(run_dir: Path, preset: str, verdicts: list[Verdict]) -> str:
     ]
     for verdict in sorted(verdicts, key=lambda v: (order.index(v.outcome), v.rel)):
         ratio = "" if verdict.similarity is None else f"{verdict.similarity:.1%}"
-        details = "; ".join(verdict.reasons + verdict.notes).replace("|", "\\|")
+        details = " ".join("; ".join(verdict.reasons + verdict.notes).split()).replace("|", "\\|")
         lines.append(f"| {verdict.rel} | {verdict.outcome} | {ratio} | {details} |")
     return "\n".join(lines) + "\n"
 
@@ -324,6 +332,8 @@ def approve(samples: Path, files: list[str], *, every: bool = False, run_dir: Pa
     approved = []
     for name in files:
         rel = Path(name.replace("\\", "/"))
+        if rel.is_absolute() or rel.drive or ".." in rel.parts:
+            raise SystemExit(f"{name}: not a path inside the run")
         base = run_dir / rel
         md, meta = base.with_name(base.name + ".md"), base.with_name(base.name + ".json")
         if not md.is_file() or not meta.is_file():
@@ -351,7 +361,7 @@ def main(argv: list[str] | None = None) -> int:
 
     run_cmd = sub.add_parser("run", help="convert every sample and compare with the approved output")
     run_cmd.add_argument("--only", help='glob on the relative path, e.g. "scans/*"')
-    run_cmd.add_argument("--preset", default=DEFAULT_PRESET)
+    run_cmd.add_argument("--preset", default=DEFAULT_PRESET, choices=tuple(PRESETS))
     run_cmd.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S)
 
     approve_cmd = sub.add_parser("approve", help="accept the latest run's output as correct")

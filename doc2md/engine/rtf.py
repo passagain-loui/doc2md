@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import re
 
+from doc2md.core.encoding import join_surrogates
+
 _CONTROL_RE = re.compile(r"\\([a-zA-Z]+)(-?\d+)? ?|\\'([0-9a-fA-F]{2})|\\([^a-zA-Z])")
 _SKIP_DESTINATIONS = frozenset({
     "fonttbl", "colortbl", "stylesheet", "info", "pict", "header", "footer",
@@ -23,7 +25,7 @@ def rtf_to_text(data: bytes) -> str:
     codepage = "cp1252"
     match = re.search(r"\\ansicpg(\d+)", text)
     if match:
-        codepage = f"cp{match.group(1)}"
+        codepage = "utf-8" if match.group(1) == "65001" else f"cp{match.group(1)}"
     unicode_skip = 1
 
     out: list[str] = []
@@ -37,8 +39,8 @@ def rtf_to_text(data: bytes) -> str:
     def flush_bytes() -> None:
         if pending:
             try:
-                out.append(pending.decode(codepage))
-            except (UnicodeDecodeError, LookupError):
+                out.append(pending.decode(codepage, errors="replace"))
+            except LookupError:
                 out.append(pending.decode("cp1252", errors="replace"))
             pending.clear()
 
@@ -89,6 +91,8 @@ def rtf_to_text(data: bytes) -> str:
                 out.append(" ")
             elif symbol == "_":
                 out.append("-")
+            elif symbol in "\r\n":
+                out.append("\n\n")
             continue
         if word in _SKIP_DESTINATIONS:
             skipping = True
@@ -106,12 +110,14 @@ def rtf_to_text(data: bytes) -> str:
         elif word == "row":
             out.append("\n")
         elif word == "uc" and number is not None:
-            unicode_skip = int(number)
+            unicode_skip = max(0, int(number))
         elif word == "u" and number is not None:
             code = int(number)
-            out.append(chr(code + 65536 if code < 0 else code))
+            if code < 0:
+                code += 0x10000
+            out.append(chr(code) if 0 <= code <= 0xFFFF else "\ufffd")
             skip_chars = unicode_skip
     flush_bytes()
-    result = "".join(out)
+    result = join_surrogates("".join(out))
     result = re.sub(r"[ \t]+\n", "\n", result)
     return re.sub(r"\n{3,}", "\n\n", result).strip()

@@ -20,10 +20,10 @@ runner = CliRunner()
 
 
 class _OcrStubEngine:
-    """An in-thread engine whose raw output carries encoded review lines."""
+    """An engine whose raw output carries encoded review lines."""
 
     name = "ocr-stub"
-    requires_process_isolation = False
+    requires_process_isolation = True  # like the real PDF and OCR engines
 
     def __init__(self, output):
         self._output = output
@@ -45,7 +45,7 @@ def _convert_with_engine_output(monkeypatch, tmp_path, output):
         lambda path: Detection(kind=FileKind.TEXT, mime="text/plain", confidence="high"),
     )
     monkeypatch.setattr(conv_mod, "get_engine", lambda kind: _OcrStubEngine(output))
-    monkeypatch.setattr(conv_mod, "_run_in_thread", lambda payload, timeout, cancel=None: output)
+    monkeypatch.setattr(conv_mod, "_run_in_process", lambda *args: output)
     return Converter().convert_file(source)
 
 

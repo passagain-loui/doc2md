@@ -13,7 +13,6 @@ import argparse
 import re
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -34,17 +33,12 @@ WINGET_PACKAGE_ID = "JRSoftware.InnoSetup"
 
 
 def read_version() -> str:
-    try:
-        if sys.version_info >= (3, 11):
-            import tomllib
-
-            with open(PYPROJECT, "rb") as fh:
-                return str(tomllib.load(fh)["project"]["version"])
-    except Exception:
-        pass
+    """The version in pyproject.toml; an installer with a made-up one is worse than none."""
     text = PYPROJECT.read_text(encoding="utf-8")
-    match = re.search(r'^version\s*=\s*"([^"]+)"', text, re.MULTILINE)
-    return match.group(1) if match else "0.0.0"
+    match = re.search(r'^\[tool\.poetry\][^\[]*?^version\s*=\s*"([^"]+)"', text, re.MULTILINE)
+    if match is None:
+        raise SystemExit(f"[installer] no version under [tool.poetry] in {PYPROJECT}")
+    return match.group(1)
 
 
 def find_iscc() -> Path | None:
@@ -131,7 +125,7 @@ def main() -> int:
     if not PAYLOAD_EXE.is_file():
         print(
             f"[installer] Missing payload: {PAYLOAD_EXE}\n"
-            "[installer] Build it first with:  python build_exe.py"
+            "[installer] Build it first with:  python build_exe.py --onedir"
         )
         return 2
 
@@ -158,10 +152,9 @@ def main() -> int:
     print("-" * 62)
     print("Usage:")
     print("  1. Run the Setup exe (per-user, no admin required).")
-    print("  2. Installs to %LOCALAPPDATA%\\doc2md and appends it to the user PATH.")
-    print("  3. Right-click any file -> 'Convert to Token-Optimized Markdown'")
-    print("     (runs: doc2md.exe \"<file>\" -c -s)")
-    print("  4. Uninstall removes the app folder, PATH entry, and context menu.")
+    print("  2. Installs to %LOCALAPPDATA%\\Programs\\doc2md, with a Start menu entry.")
+    print("  3. Optional right-click menu: doc2md.exe install-context-menu")
+    print("     (remove it with uninstall-context-menu before uninstalling)")
     print("=" * 62)
     return 0
 

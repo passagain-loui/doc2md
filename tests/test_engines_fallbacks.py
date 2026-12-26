@@ -199,24 +199,17 @@ def test_docx_style_variants(tmp_path):
 
 
 def test_docx_table_to_markdown_static_padding():
+    from types import SimpleNamespace
+
+    import docx
+
     from doc2md.engine.docx_engine import DocxEngine
 
-    class Cell:
-        def __init__(self, text):
-            self._text = text
-
-        @property
-        def text(self):
-            return self._text
-
-    class Row:
-        def __init__(self, cells):
-            self.cells = cells
-
-    class Table:
-        rows = [Row([Cell("h1")]), Row([Cell("a"), Cell("b")])]
-
-    md = DocxEngine._table_to_markdown(Table())
+    grid = docx.Document().add_table(rows=2, cols=2)
+    for (row, column), text in {(0, 0): "h1", (1, 0): "a", (1, 1): "b"}.items():
+        grid.cell(row, column).text = text
+    ragged = [SimpleNamespace(cells=grid.rows[0].cells[:1]), grid.rows[1]]
+    md = DocxEngine._table_to_markdown(SimpleNamespace(rows=ragged))
     assert "| h1 |  |" in md
     assert "| a | b |" in md
 

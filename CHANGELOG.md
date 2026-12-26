@@ -1,5 +1,61 @@
 # Changelog
 
+## [1.7.0] (2026-12-26) - A LIVE STATUS STRIP, A RESULTS DASHBOARD, AND A LARGE ROUND OF BUG FIXES
+
+### Added
+
+- **Live status strip** in place of the progress bar: a ring with the overall
+  percentage, the current file and OCR page, a moving wave while converting, one
+  segment per file (colour and icon, details on hover) and a count per status.
+  It stands still when Windows is set to show no animations. With thousands of
+  files the segments become one bar by status.
+- **Dashboard tab** beside Markdown Preview: files, time, tokens, tables and OCR
+  pages, a donut of the outcomes, time per file, and OCR quality.
+
+### Changed
+
+- `--timeout` is used exactly as given. Without it, PDFs and images get up to
+  10 minutes and everything else 60 seconds, as before.
+- `--stdout` prints only the document; progress and summaries go to stderr.
+- The GUI's Send to Sandbox leaves out files with a Warning, like the command line.
+- The FORMAT choice (.md / .txt) now applies to every export.
+- The first-page thumbnail code is gone: it was never visible, but opened every
+  selected PDF on the window's own thread.
+- The installer removes the previous version's libraries before copying the new ones.
+
+### Fixed
+
+- **Word**: links and e-mail addresses inside a paragraph, and text in content
+  controls, were dropped. Numbered lists keep their numbers.
+- **Excel**: a table with vertically merged data cells could collapse into its
+  header; sheets without a size record lost every column but the first; whole
+  numbers formatted as percent, and CSV fields with line breaks, came out wrong.
+- **PowerPoint**: `-15%` became `15%`; words were split where the style changes; a
+  slide number could become the title.
+- **Old formats**: emoji shifted headings, tables and bold text in `.doc`, and broke
+  the output of RTF; damaged tables and pages no longer spoil the rest.
+- **HTML / e-mail**: deeply nested lists took exponential time; a link or bold word
+  split its paragraph; forms were dropped; only the first text part was kept.
+- **PDF / OCR**: a table that could not be read was also erased from the page text;
+  one damaged page could fail the whole file; images with a transparent background
+  were read as black; RapidOCR lines were out of order; a correction could change
+  part of another word; a rescued line could replace the wrong line; a real small
+  table with tick boxes could be dropped.
+- **OCR processes** and their Tesseract end when the time is up, when cancelled, and
+  when doc2md itself ends.
+- **Command line, config, MCP, bridge**: one locked file no longer stops a batch; a
+  config file in another encoding no longer stops the program; nothing but protocol
+  lines can reach the MCP client; the bridge never sends its token to another host
+  after a redirect and writes its manifest in one step.
+- **Chunks** of Thai text stay within the token limit; code blocks keep their blank
+  lines and fences.
+- **Window**: closing while a batch ends, closing during a folder scan or an OCR
+  check, clearing rows that were only skipped, and showing the remaining row after
+  Clear Completed. OCR Diagnostics no longer claims "ready" from a file alone.
+- **Gate and build**: `verify.ps1` counted a check that never started as passed; the
+  build now checks every runtime requirement; the installer and the OCR search only
+  start programs by full path.
+
 ## [1.6.0] (2026-11-30) - doc2md CAN BE READ BY ANOTHER PROGRAM OVER MCP
 
 ### Added

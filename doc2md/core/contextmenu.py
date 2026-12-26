@@ -43,14 +43,17 @@ def install() -> str:
     command_str = get_command()
     exe_path = sys.executable
 
-    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, MENU_KEY_PATH) as menu_key:
-        winreg.SetValueEx(menu_key, None, 0, winreg.REG_SZ, DISPLAY_NAME)
-        try:
-            winreg.SetValueEx(menu_key, "Icon", 0, winreg.REG_SZ, exe_path)
-        except OSError:
-            pass
-    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, f"{MENU_KEY_PATH}\\{COMMAND_SUBKEY}") as cmd_key:
-        winreg.SetValueEx(cmd_key, None, 0, winreg.REG_SZ, command_str)
+    try:
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, MENU_KEY_PATH) as menu_key:
+            winreg.SetValueEx(menu_key, None, 0, winreg.REG_SZ, DISPLAY_NAME)
+            try:
+                winreg.SetValueEx(menu_key, "Icon", 0, winreg.REG_SZ, exe_path)
+            except OSError:
+                pass
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, f"{MENU_KEY_PATH}\\{COMMAND_SUBKEY}") as cmd_key:
+            winreg.SetValueEx(cmd_key, None, 0, winreg.REG_SZ, command_str)
+    except OSError as exc:
+        raise ContextMenuError(f"cannot write the registry entry: {exc}") from exc
     return f"Context menu installed: {DISPLAY_NAME}"
 
 
@@ -67,16 +70,18 @@ def uninstall() -> str:
         menu_handle = winreg.OpenKey(
             winreg.HKEY_CURRENT_USER, MENU_KEY_PATH, 0, delete_access
         )
-    except (FileNotFoundError, OSError):
+    except FileNotFoundError:
         return "Context menu not installed"
+    except OSError as exc:
+        raise ContextMenuError(f"cannot open the registry entry: {exc}") from exc
 
     try:
         try:
-            winreg.OpenKey(menu_handle, COMMAND_SUBKEY, 0, delete_access)
-        except (FileNotFoundError, OSError):
-            pass
-        else:
             winreg.DeleteKey(menu_handle, COMMAND_SUBKEY)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise ContextMenuError(f"cannot remove the registry entry: {exc}") from exc
     finally:
         try:
             menu_handle.Close()
@@ -85,8 +90,10 @@ def uninstall() -> str:
 
     try:
         winreg.DeleteKey(winreg.HKEY_CURRENT_USER, MENU_KEY_PATH)
-    except (FileNotFoundError, OSError):
+    except FileNotFoundError:
         return "Context menu not installed"
+    except OSError as exc:
+        raise ContextMenuError(f"cannot remove the registry entry: {exc}") from exc
     return "Context menu removed"
 
 

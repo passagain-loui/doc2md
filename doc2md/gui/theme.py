@@ -63,6 +63,15 @@ _ICONS: dict[str, str] = {
         '<path d="M13.5 4.5H19a1.5 1.5 0 0 1 1.5 1.5v12a1.5 1.5 0 0 1-1.5 1.5h-5.5"/>'
         '<path d="M3.5 12h10m0 0-3.5-3.5M13.5 12 10 15.5"/>'
     ),
+    # Arrow leaving a box: open in another program.
+    "open": '<path d="M13.5 4.5h6v6"/><path d="m19.5 4.5-9 9"/><path d="M18 14v4.5a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 4 18.5v-11A1.5 1.5 0 0 1 5.5 6H10"/>',
+    # Statuses: done, attention, failed, waiting.
+    "check": '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
+    "alert": '<path d="M12 4 21 19.5H3Z"/><path d="M12 10v4.5M12 17v.2"/>',
+    "cross": '<path d="m6.5 6.5 11 11m0-11-11 11"/>',
+    "clock": '<circle cx="12" cy="12" r="8"/><path d="M12 7.5V12l3 2"/>',
+    "chevron_left": '<path d="m14.5 6-6 6 6 6"/>',
+    "chevron_right": '<path d="m9.5 6 6 6-6 6"/>',
     # Broom: sanitize / clear.
     "clear": '<path d="M4.5 19.5 12 12m3-3 4.5-4.5"/><path d="M4.5 19.5h6l3-3-3-3-6 6Z"/>',
 }
@@ -116,6 +125,8 @@ QWidget {{
     font-family: "Segoe UI", "Leelawadee UI", "Noto Sans Thai", Arial, sans-serif;
     font-size: 13px;
 }}
+/* Text sits on whatever is behind it, without a box of the window colour. */
+QLabel, QCheckBox {{ background-color: transparent; }}
 
 QLabel#Title {{
     font-size: 21px;
@@ -126,6 +137,7 @@ QLabel#Subtitle {{
     font-size: 12px;
     color: {TEXT_MUTED};
 }}
+QLabel#Muted {{ color: {TEXT_MUTED}; }}
 QLabel#SectionLabel {{
     font-size: 11px;
     font-weight: 600;
@@ -138,6 +150,23 @@ QFrame#Card {{
     border: 1px solid {BORDER};
     border-radius: 12px;
 }}
+
+QLabel#TileValue {{ font-size: 20px; font-weight: 600; }}
+QScrollArea#Plain, QScrollArea#Plain > QWidget, QScrollArea#Plain > QWidget > QWidget {{ background-color: transparent; }}
+
+QTabWidget::pane {{ border: none; }}
+QTabBar {{ background-color: transparent; }}
+QTabBar::tab {{
+    background-color: transparent;
+    color: {TEXT_MUTED};
+    border: none;
+    border-bottom: 2px solid transparent;
+    padding: 4px 12px 6px 12px;
+    font-weight: 600;
+}}
+QTabBar::tab:hover {{ color: {TEXT}; }}
+QTabBar::tab:focus {{ color: {ACCENT_HOVER}; }}
+QTabBar::tab:selected {{ color: {TEXT}; border-bottom-color: {ACCENT}; }}
 
 QFrame#DropZone {{
     background-color: {SURFACE_ALT};
@@ -196,12 +225,6 @@ QLabel#WarningBanner {{
     padding: 8px 12px;
     color: {WARNING};
     font-weight: 600;
-}}
-
-QLabel#Thumbnail {{
-    background-color: {SURFACE_ALT};
-    border: 1px solid {BORDER};
-    border-radius: 8px;
 }}
 
 QPushButton {{
@@ -273,19 +296,6 @@ QHeaderView::section {{
     border-bottom: 1px solid {BORDER};
     padding: 7px 8px;
     font-weight: 600;
-}}
-
-QProgressBar {{
-    background-color: {SURFACE_ALT};
-    border: 1px solid {BORDER};
-    border-radius: 8px;
-    height: 20px;
-    text-align: center;
-    color: {TEXT};
-}}
-QProgressBar::chunk {{
-    background-color: {ACCENT};
-    border-radius: 7px;
 }}
 
 QScrollBar:vertical {{

@@ -203,53 +203,6 @@ def test_quality_detail_placeholder_when_nothing_selected(window):
     assert window.quality_detail.text() == "Select a converted file to see its quality summary."
 
 
-# --- thumbnails ----------------------------------------------------------------------
-
-
-def test_pdf_thumbnail_is_shown_for_a_text_pdf(window, qapp, tmp_path):
-    pdf = _make_text_pdf(tmp_path / "doc.pdf")
-    window.add_paths([pdf])
-    run_batch(window, qapp)
-
-    window.file_tree.setCurrentItem(window.file_tree.topLevelItem(0))
-    qapp.processEvents()
-
-    assert not window.thumbnail_label.isHidden()
-    assert not window.thumbnail_label.pixmap().isNull()
-
-
-def test_thumbnail_hidden_for_a_text_file(window, qapp, tmp_path):
-    source = make_txt(tmp_path, "good.txt")
-    window.add_paths([source])
-    run_batch(window, qapp)
-
-    window.file_tree.setCurrentItem(window.file_tree.topLevelItem(0))
-    qapp.processEvents()
-
-    assert window.thumbnail_label.isHidden()
-
-
-def test_thumbnail_cleared_when_selection_is_cleared(window, qapp, tmp_path):
-    pdf = _make_text_pdf(tmp_path / "doc.pdf")
-    window.add_paths([pdf])
-    run_batch(window, qapp)
-    window.file_tree.setCurrentItem(window.file_tree.topLevelItem(0))
-    qapp.processEvents()
-    assert not window.thumbnail_label.isHidden()
-
-    window.clear_files()
-    assert window.thumbnail_label.isHidden()
-
-
-def test_thumbnail_label_is_not_a_top_level_window(window):
-    """An unparented QWidget is a real top-level window in Qt - calling
-    .show() on one (as _update_thumbnail does whenever a PDF/image row is
-    selected) would pop up a genuine floating OS window. The widget must be
-    parented so it stays an ordinary, never-actually-visible child."""
-    assert window.thumbnail_label.parent() is not None
-    assert window.thumbnail_label.isWindow() is False
-
-
 # --- folder skip UX: collect_files reasons -------------------------------------------
 
 

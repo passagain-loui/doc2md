@@ -19,6 +19,7 @@ Design notes that matter for correctness rather than looks:
 from __future__ import annotations
 
 import logging
+import os
 import threading
 from pathlib import Path
 
@@ -28,7 +29,6 @@ from PyQt6.QtGui import (
     QDesktopServices,
     QFontMetrics,
     QGuiApplication,
-    QPixmap,
     QTextCursor,
     QTextFormat,
 )
@@ -46,11 +46,11 @@ from PyQt6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
-    QProgressBar,
     QPushButton,
     QSizePolicy,
     QSplitter,
     QStackedWidget,
+    QTabWidget,
     QTextEdit,
     QToolTip,
     QTreeWidget,
@@ -61,12 +61,22 @@ from PyQt6.QtWidgets import (
 
 from doc2md import __version__
 from doc2md.core.converter import ConversionResult, Converter
+from doc2md.core.exporter import atomic_write_text
 from doc2md.core.presets import CUSTOM, PRESET_NAMES, matching_preset, options_for
-from doc2md.core.quality import build_report, write_report_atomic
+from doc2md.core.quality import QualityMetrics, build_report, write_report_atomic
 from doc2md.core.review import REPAIR_LOSS_CONFIDENCE, with_inline_flags
 from doc2md.core.router import RECURSIVE_SCAN_EXCLUDED_SUFFIXES, FileKind, detect
 from doc2md.gui import theme
 from doc2md.gui.ocr_dialog import OcrDiagnosticsDialog
+from doc2md.gui.threads import let_finish, wait_for_all
+from doc2md.gui.visuals import (
+    FINISHED,
+    Dashboard,
+    FileSlot,
+    ResultRow,
+    StatusStrip,
+    format_seconds,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -105,7 +115,9 @@ COLUMN_STATUS = 2
 COLUMN_DETAIL = 3
 
 
-def collect_files(paths, *, recurse: bool = True) -> tuple[list[Path], list[tuple[Path, str]]]:
+def collect_files(
+    paths, *, recurse: bool = True, cancelled=lambda: False
+) -> tuple[list[Path], list[tuple[Path, str]]]:
     """Split *paths* into convertible files and rejected ``(path, reason)`` pairs.
 
     Directories are walked so a user can drop a whole folder. Duplicates are
@@ -125,6 +137,8 @@ def collect_files(paths, *, recurse: bool = True) -> tuple[list[Path], list[tupl
     generic "folder is empty" - and any recursive scan that skips at least
     one ``.md`` file (even alongside real convertible files) says how many,
     so the count is visible instead of silently dropped.
+
+    A walk ends early, with what it has, once *cancelled* returns True.
     """
     accepted: list[Path] = []
     rejected: list[tuple[Path, str]] = []
@@ -151,7 +165,13 @@ def collect_files(paths, *, recurse: bool = True) -> tuple[list[Path], list[tupl
         if path.is_file():
             push(path)
         elif path.is_dir() and recurse:
-            all_children = sorted(p for p in path.rglob("*") if p.is_file())
+            all_children = []
+            for found in path.rglob("*"):
+                if cancelled():
+                    return accepted, rejected
+                if found.is_file():
+                    all_children.append(found)
+            all_children.sort()
             md_skipped: list[Path] = []
             children: list[Path] = []
             for child in all_children:
@@ -175,9 +195,15 @@ def collect_files(paths, *, recurse: bool = True) -> tuple[list[Path], list[tupl
                         f"{len(md_skipped)} Markdown file(s) in this folder were "
                         "skipped (already-converted output is not re-ingested)",
                     ))
+                usable = False
                 for child in children:
+                    if cancelled():
+                        return accepted, rejected
                     if _kind_of(child) in SUPPORTED_KINDS:
+                        usable = True
                         push(child)
+                if not usable:
+                    rejected.append((path, f"no supported files in this folder ({len(children)} skipped)"))
         else:
             rejected.append((path, "not found"))
     return accepted, rejected
@@ -211,25 +237,25 @@ def _format_rows_detected(quality) -> str | None:
 class ScanWorker(QObject):
     """Walks dropped folders off the GUI thread so a huge tree cannot freeze it."""
 
-    done = pyqtSignal(list, list)
+    done = pyqtSignal(int, list, list)
 
-    def __init__(self, paths: list[Path]) -> None:
+    def __init__(self, scan_id: int, paths: list[Path]) -> None:
         super().__init__()
+        self._id = scan_id
         self._paths = paths
+        self._cancelled = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancelled.set()
 
     def run(self) -> None:
         try:
-            accepted, rejected = collect_files(self._paths)
+            accepted, rejected = collect_files(self._paths, cancelled=self._cancelled.is_set)
         except Exception:  # pragma: no cover - collect_files is defensive
             logger.exception("folder scan failed")
             accepted = []
             rejected = [(path, "could not be scanned") for path in self._paths]
-        self.done.emit(accepted, rejected)
-
-
-# Scan threads whose window closed mid-scan: kept referenced until they finish,
-# because destroying a running QThread aborts the process.
-_ORPHANED_SCANS: list[tuple[QThread, ScanWorker]] = []
+        self.done.emit(self._id, accepted, rejected)
 
 
 class ConversionWorker(QObject):
@@ -250,7 +276,7 @@ class ConversionWorker(QObject):
     finished = pyqtSignal(int, int, bool)
 
     def __init__(
-        self, files: "list[Path] | dict[int, Path]", options: dict, timeout: float
+        self, files: "list[Path] | dict[int, Path]", options: dict, timeout: float | None = None
     ) -> None:
         super().__init__()
         # A plain list is enumerated from 0 (the whole-batch case); a dict
@@ -260,7 +286,7 @@ class ConversionWorker(QObject):
             dict(files) if isinstance(files, dict) else dict(enumerate(files))
         )
         self._options = dict(options)
-        self._timeout = float(timeout)
+        self._timeout = timeout
         self._cancelled = False
         self._cancel_event = threading.Event()
 
@@ -304,6 +330,7 @@ class ConversionWorker(QObject):
             else:
                 if result.success:
                     succeeded += 1
+                    result.token_estimate  # counted here, so the window never waits for it
                     self.file_finished.emit(
                         index, True, result.markdown, "", result.warning or "", result
                     )
@@ -467,6 +494,7 @@ class MainWindow(QMainWindow):
         self._scan_thread: QThread | None = None
         self._scan_worker: ScanWorker | None = None
         self._scan_queue: list[list[Path]] = []
+        self._scan_id = 0
         self._worker: ConversionWorker | None = None
         self._close_after_cancel = False
         self._ocr_dpi = 300
@@ -483,20 +511,27 @@ class MainWindow(QMainWindow):
         central = QWidget()
         self.setCentralWidget(central)
         root = QVBoxLayout(central)
-        root.setContentsMargins(18, 16, 18, 12)
-        root.setSpacing(12)
+        root.setContentsMargins(18, 12, 18, 10)
+        root.setSpacing(10)
 
         root.addLayout(self._build_header())
         root.addWidget(self._build_settings_card())
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.addWidget(self._build_file_list())
-        splitter.addWidget(self._build_preview())
+        self.result_tabs = QTabWidget()
+        self.result_tabs.setDocumentMode(True)
+        self.result_tabs.tabBar().setDrawBase(False)
+        self.result_tabs.addTab(self._build_preview(), "Markdown Preview")
+        self.dashboard = Dashboard()
+        self.result_tabs.addTab(self.dashboard, "Dashboard")
+        splitter.addWidget(self.result_tabs)
         splitter.setStretchFactor(0, 2)
         splitter.setStretchFactor(1, 3)
         root.addWidget(splitter, 1)
 
-        root.addWidget(self._build_progress())
+        self.status_strip = StatusStrip()
+        root.addWidget(self.status_strip)
         root.addLayout(self._build_recovery_buttons())
         root.addLayout(self._build_buttons())
 
@@ -521,7 +556,7 @@ class MainWindow(QMainWindow):
         grid = QGridLayout(card)
         grid.setContentsMargins(16, 14, 16, 14)
         grid.setHorizontalSpacing(10)
-        grid.setVerticalSpacing(10)
+        grid.setVerticalSpacing(8)
 
         grid.addWidget(self._section_label("OUTPUT FOLDER"), 0, 0)
         self.output_edit = QLineEdit(str(Path.home() / "Documents"))
@@ -555,6 +590,7 @@ class MainWindow(QMainWindow):
         grid.addWidget(self.ocr_combo, 1, 4)
 
         options = QHBoxLayout()
+        options.setSpacing(16)
         self.ocr_check = QCheckBox("OCR scanned pages")
         self.ocr_check.setChecked(True)
         self.ocr_check.toggled.connect(self._on_ocr_setting_changed)
@@ -667,9 +703,8 @@ class MainWindow(QMainWindow):
     def _build_preview(self) -> QWidget:
         container = QWidget()
         layout = QVBoxLayout(container)
-        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setContentsMargins(0, 8, 0, 0)
         layout.setSpacing(4)
-        layout.addWidget(self._section_label("MARKDOWN PREVIEW"))
 
         # Toolbar row: badge, review navigator, action buttons. The quality
         # facts get their own full-width line just below (quality_detail).
@@ -691,11 +726,15 @@ class MainWindow(QMainWindow):
         nav.setSpacing(4)
         self.review_chip = QLabel("")
         self.review_chip.setObjectName("ReviewChip")
-        self.review_prev_button = QPushButton("‹")
+        self.review_prev_button = QPushButton()
+        self.review_prev_button.setIcon(theme.make_icon("chevron_left", color=theme.WARNING))
+        self.review_prev_button.setAccessibleName("Previous line to review")
         self.review_prev_button.setObjectName("ReviewNav")
         self.review_prev_button.setToolTip("Previous line to review")
         self.review_prev_button.clicked.connect(lambda: self.goto_review_line(-1))
-        self.review_next_button = QPushButton("Next ›")
+        self.review_next_button = QPushButton("Next")
+        self.review_next_button.setIcon(theme.make_icon("chevron_right", color=theme.WARNING))
+        self.review_next_button.setLayoutDirection(Qt.LayoutDirection.RightToLeft)  # icon after the text
         self.review_next_button.setObjectName("ReviewNav")
         self.review_next_button.setToolTip("Jump to the next line to review")
         self.review_next_button.clicked.connect(lambda: self.goto_review_line(1))
@@ -709,8 +748,10 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(self.review_nav)
 
         self.open_original_button = QPushButton("Open Original")
+        self.open_original_button.setIcon(theme.make_icon("open"))
         self.open_original_button.clicked.connect(self.open_original)
         self.row_copy_button = QPushButton("Copy Selected")
+        self.row_copy_button.setIcon(theme.make_icon("copy"))
         self.row_copy_button.setToolTip("Copy this file's Markdown to clipboard.")
         self.row_copy_button.clicked.connect(self.copy_selected_markdown)
         for button in (self.open_original_button, self.row_copy_button):
@@ -724,19 +765,6 @@ class MainWindow(QMainWindow):
         self.warning_banner.setWordWrap(True)
         self.warning_banner.hide()
         layout.addWidget(self.warning_banner)
-
-        # Thumbnail widget kept for internal logic but never shown in layout.
-        # Must be parented (not QLabel() with no parent) - an unparented
-        # QWidget is a top-level window in Qt, so .show() in
-        # _update_thumbnail() would pop up a real floating OS window every
-        # time a PDF/image row is selected. Parenting makes it a normal
-        # child; moving it off-screen keeps it from being painted even
-        # though nothing lays it out.
-        self.thumbnail_label = QLabel(container)
-        self.thumbnail_label.setObjectName("Thumbnail")
-        self.thumbnail_label.setFixedSize(140, 140)
-        self.thumbnail_label.move(-1000, -1000)
-        self.thumbnail_label.hide()
 
         # Last widget in the layout, same as file_tree is in its own column,
         # so both boxes' bottom edges land flush with each other - no dead
@@ -754,23 +782,11 @@ class MainWindow(QMainWindow):
         # Hover tooltips on highlighted review lines (see eventFilter).
         self.preview.viewport().installEventFilter(self)
         self.preview.cursorPositionChanged.connect(self._update_review_chip)
+        # Less than Qt's own minimum, so a low window takes room from the text
+        # and not from the settings and buttons.
+        self.preview.setMinimumHeight(48)
         layout.addWidget(self.preview, 1)
 
-        return container
-
-    def _build_progress(self) -> QWidget:
-        container = QWidget()
-        layout = QHBoxLayout(container)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(10)
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setRange(0, 100)
-        self.progress_bar.setValue(0)
-        self.progress_bar.setFormat("%p%")
-        self.progress_label = QLabel("0 / 0")
-        self.progress_label.setObjectName("Subtitle")
-        layout.addWidget(self.progress_bar, 1)
-        layout.addWidget(self.progress_label)
         return container
 
     def _build_recovery_buttons(self) -> QHBoxLayout:
@@ -834,7 +850,7 @@ class MainWindow(QMainWindow):
         self.export_each_file_button.setIcon(theme.make_icon("document"))
         self.export_each_file_button.setToolTip(
             "Save every converted file separately into a folder you choose, "
-            "one .md per source file (instead of combining them all into one)."
+            "one .md or .txt (see FORMAT) per source file instead of one combined file."
         )
         self.export_each_file_button.clicked.connect(self.export_each_file)
 
@@ -865,15 +881,32 @@ class MainWindow(QMainWindow):
 
     def _start_next_scan(self) -> None:
         thread = QThread()
-        worker = ScanWorker(self._scan_queue.pop(0))
+        self._scan_id += 1
+        worker = ScanWorker(self._scan_id, self._scan_queue.pop(0))
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
         worker.done.connect(self._on_scan_done)
+        # Direct: the thread must end by itself even when no event loop is left.
+        worker.done.connect(thread.quit, Qt.ConnectionType.DirectConnection)
         self._scan_thread, self._scan_worker = thread, worker
         self.statusBar().showMessage("Scanning folder…")
         thread.start()
+        self._update_actions()
 
-    def _on_scan_done(self, accepted: list, rejected: list) -> None:
+    def _abandon_scan(self) -> None:
+        """Drop the queued and the running folder scan; nobody wants the result."""
+        self._scan_queue.clear()
+        self._scan_id += 1
+        thread, worker = self._scan_thread, self._scan_worker
+        self._scan_thread = self._scan_worker = None
+        if thread is not None and worker is not None:
+            worker.cancel()
+            let_finish(thread, worker)
+
+    def _on_scan_done(self, scan_id: int, accepted: list, rejected: list) -> None:
+        # Told by number: sender() is not reliable for a worker in another thread.
+        if scan_id != self._scan_id:
+            return  # an abandoned scan
         thread, worker = self._scan_thread, self._scan_worker
         self._scan_thread = self._scan_worker = None
         if thread is not None:
@@ -935,6 +968,7 @@ class MainWindow(QMainWindow):
     def clear_files(self) -> None:
         if self._is_running():
             return
+        self._abandon_scan()
         self._files.clear()
         self._items.clear()
         self._markdown.clear()
@@ -944,8 +978,7 @@ class MainWindow(QMainWindow):
         self._warnings = 0
         self.file_tree.clear()
         self._reset_preview_panel()
-        self.progress_bar.setValue(0)
-        self.progress_label.setText("0 / 0")
+        self.status_strip.reset()
         self.statusBar().showMessage("Cleared")
         self._update_actions()
 
@@ -999,7 +1032,7 @@ class MainWindow(QMainWindow):
             if old_i in self._output_paths
         }
 
-        self._reset_preview_panel()
+        self._refresh_selection()
         self.statusBar().showMessage(f"Cleared {len(remove_positions)} completed file(s)")
         self._update_actions()
 
@@ -1037,20 +1070,28 @@ class MainWindow(QMainWindow):
         present it. Checked before any conversion runs, not discovered only
         after a scanned document comes back as metadata-only.
         """
-        from doc2md.core.ocr_setup import find_tesseract
+        from doc2md.core import ocr_setup
 
-        if find_tesseract() is not None:
-            return True, "Tesseract ready"
+        binary = ocr_setup.find_tesseract()
+        if binary is not None:
+            names = {"tha": "Thai", "eng": "English"}
+            languages = ocr_setup.languages_on_disk(binary)
+            if languages is None:
+                return True, "Tesseract found"
+            missing = [name for code, name in names.items() if code not in languages]
+            if missing:
+                return True, f"Tesseract found, but no {' or '.join(missing)} data - see OCR Diagnostics"
+            return True, "Tesseract found (Thai + English)"
         try:
             import rapidocr_onnxruntime  # noqa: F401
 
-            return True, "RapidOCR ready"
+            return True, "RapidOCR found, but it may not read Thai - see OCR Diagnostics"
         except ImportError:
             return False, "OCR unavailable - click OCR Diagnostics to install it"
 
     def _refresh_ocr_backend_status(self) -> None:
         available, message = self._ocr_backend_status()
-        prefix = "✓" if available else "⚠"
+        prefix = "✓" if available and ", but " not in message else "⚠"
         self.ocr_backend_label.setText(f"{prefix} {message}")
         self.ocr_backend_label.setToolTip(
             message if available else
@@ -1121,6 +1162,7 @@ class MainWindow(QMainWindow):
     def show_ocr_diagnostics(self) -> None:
         dialog = OcrDiagnosticsDialog(self)
         dialog.exec()
+        dialog.deleteLater()
         self._refresh_ocr_backend_status()
 
     def start_conversion(self) -> None:
@@ -1130,11 +1172,12 @@ class MainWindow(QMainWindow):
         for item in self._items:
             self._paint_status(item, STATUS_QUEUED)
             item.setText(COLUMN_DETAIL, "")
+            item.setToolTip(COLUMN_DETAIL, "")
         self._markdown.clear()
         self._review.clear()
         self._results.clear()
         self._output_paths.clear()
-        self._reset_preview_panel()
+        self._refresh_selection()
         self._run_conversion(dict(enumerate(self._files)))
 
     def retry_failed(self) -> None:
@@ -1164,7 +1207,8 @@ class MainWindow(QMainWindow):
             self._output_paths.pop(i, None)
             self._paint_status(self._items[i], STATUS_QUEUED)
             self._items[i].setText(COLUMN_DETAIL, "")
-        self._reset_preview_panel()
+            self._items[i].setToolTip(COLUMN_DETAIL, "")
+        self._refresh_selection()
         self._run_conversion(files_by_index)
 
     def _run_conversion(self, files_by_index: dict) -> None:
@@ -1175,23 +1219,21 @@ class MainWindow(QMainWindow):
         creates a new row, whether it ends in Success or Error again.
         """
         self._warnings = 0
-        self.progress_bar.setRange(0, 100)
-        self.progress_bar.setValue(0)
-        self.progress_label.setText(f"0 / {len(files_by_index)}")
+        self._close_after_cancel = False
 
         self._thread = QThread(self)
-        self._worker = ConversionWorker(files_by_index, self.conversion_options(), timeout=60.0)
+        self._worker = ConversionWorker(files_by_index, self.conversion_options())
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
         self._worker.file_started.connect(self._on_file_started)
         self._worker.file_finished.connect(self._on_file_finished)
-        self._worker.progress.connect(self._on_progress)
         self._worker.page_progress.connect(self._on_page_progress)
         self._worker.finished.connect(self._on_batch_finished)
         self._thread.start()
 
         self.statusBar().showMessage(f"Converting {len(files_by_index)} file(s)…")
         self._update_actions()
+        self.status_strip.start(list(files_by_index))
 
     def cancel_conversion(self) -> None:
         if self._worker is not None:
@@ -1203,20 +1245,17 @@ class MainWindow(QMainWindow):
         if 0 <= index < len(self._items):
             self._paint_status(self._items[index], STATUS_CONVERTING)
         self.statusBar().showMessage(f"Converting {name}…")
-        # Indeterminate/busy by default - honest for the common case where
-        # this file's format has no page loop to report real progress from.
-        # _on_page_progress switches this to a real page count the moment
-        # a PDF OCR path reports one; it is reset here so a previous file's
-        # "Page N/M" format never lingers on a file that won't send any.
-        self.progress_bar.setFormat("%p%")
-        self.progress_bar.setRange(0, 0)
+        # No fraction yet: most formats have no page loop to report progress
+        # from; _on_page_progress gives one once an OCR path counts pages.
+        self.status_strip.update_file(index, "converting")
+        self.status_strip.set_current(name, "")
 
     def _on_page_progress(self, index: int, current: int, total: int) -> None:
         if total <= 0 or index != self._current_converting_index:
             return
-        self.progress_bar.setRange(0, total)
-        self.progress_bar.setValue(current)
-        self.progress_bar.setFormat(f"Page {current}/{total}")
+        # Reported when page *current* starts, so that one is not done yet.
+        self.status_strip.update_file(index, "converting", fraction=(current - 1) / total)
+        self.status_strip.set_current(self._files[index].name, f"page {current} of {total}")
 
     def _on_file_finished(
         self, index: int, ok: bool, markdown: str, error: str, warning: str, result
@@ -1226,6 +1265,8 @@ class MainWindow(QMainWindow):
         item = self._items[index]
         if result is not None:
             self._results[index] = result
+        shown = self.file_tree.currentItem()
+        item.setToolTip(COLUMN_DETAIL, warning if ok else error)
         if ok:
             self._markdown[index] = markdown
             self._review[index] = list(getattr(result, "review_lines", None) or [])
@@ -1233,31 +1274,25 @@ class MainWindow(QMainWindow):
                 self._warnings += 1
                 self._paint_status(item, STATUS_WARNING)
                 item.setText(COLUMN_DETAIL, warning)
-                item.setToolTip(COLUMN_DETAIL, warning)
             else:
                 self._paint_status(item, STATUS_SUCCESS)
                 item.setText(COLUMN_DETAIL, "")
-            if self.file_tree.currentItem() is None:
-                self.file_tree.setCurrentItem(item)
+            if shown is None:
+                self.file_tree.setCurrentItem(item)  # which shows it
         else:
             self._paint_status(item, STATUS_ERROR)
             item.setText(COLUMN_DETAIL, error)
-            item.setToolTip(COLUMN_DETAIL, error)
 
-        if self._items[index] is self.file_tree.currentItem():
+        self.status_strip.update_file(
+            index, item.text(COLUMN_STATUS).lower(), seconds=getattr(result, "duration_s", None)
+        )
+
+        if item is shown:
             # Full refresh, not just the quality badge: a row selected while
             # still Queued/Converting shows an empty preview (no markdown
             # exists yet) - once it finishes, the preview must catch up too,
             # not just the quality summary.
             self._on_row_selected(self._items[index], None)
-
-    def _on_progress(self, done: int, total: int) -> None:
-        # Back to determinate now that this file's outcome is known - shows
-        # real, file-level progress between files in the batch.
-        self.progress_bar.setFormat("%p%")
-        self.progress_bar.setRange(0, 100)
-        self.progress_bar.setValue(int(done * 100 / total) if total else 0)
-        self.progress_label.setText(f"{done} / {total}")
 
     def _on_batch_finished(self, succeeded: int, failed: int, cancelled: bool) -> None:
         self._current_converting_index = -1
@@ -1267,6 +1302,11 @@ class MainWindow(QMainWindow):
         message = f"{verb} — {succeeded} converted{warn_note}, {failed} failed"
         self.statusBar().showMessage(message)
         self._update_actions()
+        slowest = max(self._results.values(), key=lambda r: r.duration_s, default=None)
+        self.status_strip.finish(message, "" if slowest is None else (
+            f"{format_seconds(sum(r.duration_s for r in self._results.values()))} in total · "
+            f"slowest {slowest.source.name} ({format_seconds(slowest.duration_s)})"
+        ))
 
         if self._close_after_cancel:
             # run() has now genuinely returned and the thread/worker are
@@ -1354,7 +1394,8 @@ class MainWindow(QMainWindow):
                 kind=_kind_of(self._files[index]).value,
             )
             for index, markdown in sorted(self._markdown.items())
-            if index < len(self._files)
+            # Like the command line: a warned file is not a real read of its document.
+            if index < len(self._files) and self._items[index].text(COLUMN_STATUS) != STATUS_WARNING
         ]
         return BridgePayload(documents=documents)
 
@@ -1397,11 +1438,13 @@ class MainWindow(QMainWindow):
             return False
 
         default_dir = self.output_edit.text().strip() or str(Path.home())
+        suffix = self.output_suffix()
         path_str, _filter = QFileDialog.getSaveFileName(
             self,
             "Export",
-            str(Path(default_dir) / "output.md"),
+            str(Path(default_dir) / f"output{suffix}"),
             "Markdown (*.md);;Plain text (*.txt);;JSON quality report (*.json)",
+            "Plain text (*.txt)" if suffix == ".txt" else "Markdown (*.md)",
         )
         if not path_str:
             return False
@@ -1424,15 +1467,15 @@ class MainWindow(QMainWindow):
                 self._warn("Nothing to export", "Convert at least one document first.")
                 return False
             try:
-                chosen.write_text(self.collected_markdown(), encoding="utf-8")
-            except OSError as exc:
+                atomic_write_text(chosen, self.collected_markdown())
+            except (OSError, UnicodeError) as exc:
                 self._warn("Export failed", f"Could not write the file: {exc}")
                 return False
         self.statusBar().showMessage(f"Exported to {path_str}")
         return True
 
     def export_each_file(self) -> bool:
-        """Write every converted file to its own ``.md`` in a chosen folder.
+        """Write every converted file to its own ``.md`` or ``.txt`` in a chosen folder.
 
         Unlike :meth:`export_content`, nothing is combined: each source file
         keeps its own name and its own destination, going through the same
@@ -1462,11 +1505,11 @@ class MainWindow(QMainWindow):
                 continue
             source = self._files[index]
             try:
-                claim_and_publish_text(
-                    source, target, ".md", self._output_markdown(index), OutputPolicy.UNIQUE
+                self._output_paths[index] = claim_and_publish_text(
+                    source, target, self.output_suffix(), self._output_markdown(index), OutputPolicy.UNIQUE
                 )
                 written += 1
-            except OSError as exc:
+            except (OSError, UnicodeError) as exc:
                 failures.append(f"{source.name}: {exc}")
 
         if not written:
@@ -1476,6 +1519,7 @@ class MainWindow(QMainWindow):
         message = f"Exported {written} file(s) to {directory}"
         if failures:
             message += f" ({len(failures)} failed)"
+            self._warn("Some files were not exported", "\n".join(failures))
         self.statusBar().showMessage(message)
         return True
 
@@ -1537,7 +1581,14 @@ class MainWindow(QMainWindow):
         self._show_quality_summary(index)
         self._update_warning_banner(index)
         self._update_row_actions(index)
-        self._update_thumbnail(index)
+
+    def _refresh_selection(self) -> None:
+        """Show the current row again after the rows or their results changed."""
+        current = self.file_tree.currentItem()
+        if current is None:
+            self._reset_preview_panel()
+        else:
+            self._on_row_selected(current, None)
 
     def _reset_preview_panel(self) -> None:
         self._current_index = None
@@ -1546,7 +1597,6 @@ class MainWindow(QMainWindow):
         self._show_quality_summary(None)
         self._update_warning_banner(None)
         self._update_row_actions(None)
-        self._update_thumbnail(None)
 
     # ------------------------------------------------------- review extras
 
@@ -1689,62 +1739,6 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Copied {len(markdown):,} character(s)")
         return True
 
-    def _update_thumbnail(self, index: int | None) -> None:
-        """First-page-only preview for PDFs and images, using only libraries
-        already required (pymupdf, Qt's own image loader) - never a fake
-        placeholder standing in for the real document."""
-        self.thumbnail_label.hide()
-        self.thumbnail_label.clear()
-        if index is None or not (0 <= index < len(self._files)):
-            return
-        source = self._files[index]
-        kind = _kind_of(source)
-        pixmap: QPixmap | None = None
-
-        if kind is FileKind.PDF:
-            pixmap = self._render_pdf_thumbnail(source)
-        elif kind is FileKind.IMAGE:
-            candidate = QPixmap(str(source))
-            pixmap = candidate if not candidate.isNull() else None
-
-        if pixmap is None:
-            return
-        scaled = pixmap.scaled(
-            self.thumbnail_label.size(),
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        self.thumbnail_label.setPixmap(scaled)
-        self.thumbnail_label.setToolTip("Preview of page 1 only - not the full document.")
-        self.thumbnail_label.show()
-
-    @staticmethod
-    def _render_pdf_thumbnail(source: Path) -> QPixmap | None:
-        try:
-            import pymupdf
-        except ImportError:
-            return None
-        try:
-            doc = pymupdf.open(filename=str(source))
-        except Exception:
-            return None
-        try:
-            if doc.page_count == 0:
-                return None
-            page = doc[0]
-            pix = page.get_pixmap(dpi=96)
-            image = QPixmap()
-            if not image.loadFromData(pix.tobytes("png"), "PNG"):
-                return None
-            return image
-        except Exception:
-            return None
-        finally:
-            try:
-                doc.close()
-            except Exception:
-                pass
-
     def _show_quality_summary(self, index: int | None) -> None:
         """Refresh the quality badge/detail row for the selected file.
 
@@ -1814,7 +1808,27 @@ class MainWindow(QMainWindow):
         self.quality_detail.setText(" · ".join(facts))
         self.quality_detail.setToolTip(" · ".join(facts))
 
+    def _refresh_visuals(self) -> None:
+        """Give the strip and the dashboard the rows as they are now."""
+        slots, rows = [], []
+        for index, (path, item) in enumerate(zip(self._files, self._items)):
+            status = item.text(COLUMN_STATUS).lower()
+            result = self._results.get(index)
+            slots.append(FileSlot(path.name, status, seconds=result.duration_s if result else None))
+            if result is None or status not in FINISHED:
+                continue
+            quality = result.quality or QualityMetrics()
+            rows.append(ResultRow(
+                path.name, status, seconds=result.duration_s, tokens=result.token_estimate,
+                tables=quality.tables_detected or 0,
+                ocr_read=quality.ocr_pages_success or 0, ocr_empty=quality.ocr_pages_empty or 0,
+                ocr_failed=quality.ocr_pages_failed or 0, review_lines=quality.ocr_review_lines or 0,
+            ))
+        self.status_strip.set_files(slots)
+        self.dashboard.set_rows(rows)
+
     def _update_actions(self) -> None:
+        self._refresh_visuals()
         running = self._is_running()
         has_files = bool(self._files)
         has_output = bool(self._markdown)
@@ -1824,7 +1838,9 @@ class MainWindow(QMainWindow):
         has_successes = STATUS_SUCCESS in statuses
         self.convert_button.setEnabled(has_files and not running)
         self.cancel_button.setEnabled(running)
-        self.clear_button.setEnabled(has_files and not running)
+        self.clear_button.setEnabled(
+            (self.file_tree.topLevelItemCount() > 0 or self._scan_thread is not None) and not running
+        )
         self.copy_button.setEnabled(has_output and not running)
         self.export_report_button.setEnabled(bool(self._markdown or self._results) and not running)
         self.export_each_file_button.setEnabled(bool(self._markdown) and not running)
@@ -1866,10 +1882,13 @@ class MainWindow(QMainWindow):
                 self,
                 "Conversion in progress",
                 "A conversion is still running. Cancel it and quit?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
             )
             if answer != QMessageBox.StandardButton.Yes:
                 event.ignore()
                 return
+        if self._is_running():  # asked again: the batch may have ended behind the question
             # Never force-delete the QThread/worker here: run() may still be
             # partway through converter.convert_file() (a slow OCR page,
             # say), and worker.cancel() only flips a flag the run() loop
@@ -1885,14 +1904,7 @@ class MainWindow(QMainWindow):
             )
             event.ignore()
             return
-        self._scan_queue.clear()
-        if self._scan_thread is not None and self._scan_worker is not None:
-            thread, worker = self._scan_thread, self._scan_worker
-            self._scan_thread = self._scan_worker = None
-            worker.done.disconnect(self._on_scan_done)
-            _ORPHANED_SCANS.append((thread, worker))
-            thread.finished.connect(lambda: _ORPHANED_SCANS.remove((thread, worker)))
-            thread.quit()
+        self._abandon_scan()
         event.accept()
 
 
@@ -1910,4 +1922,7 @@ def run_gui(argv=None) -> int:
 
     window = MainWindow()
     window.show()
-    return app.exec()
+    code = app.exec()
+    if not wait_for_all():
+        os._exit(code)  # a scan stuck on a dead network drive must not hold the program
+    return code

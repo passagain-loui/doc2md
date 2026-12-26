@@ -25,18 +25,12 @@ from pathlib import Path
 
 from doc2md.core.errors import ConversionError, EngineUnavailableError, wrap_warning
 from doc2md.core.quality import EngineOutput, QualityMetrics
-from doc2md.core.ocr_setup import find_tesseract, prepare_tesseract
-from doc2md.core.ocr_text import recognize_image
+from doc2md.core.ocr_setup import checked_language, find_tesseract, prepare_tesseract
+from doc2md.core.ocr_text import is_missing_language, recognize_image, to_rgb
 from doc2md.core.router import FileKind
 from doc2md.engine.base import BaseEngine
 
 DEFAULT_OCR_LANG = "tha+eng"
-
-_MISSING_LANGUAGE_MARKERS = (
-    "failed loading language",
-    "could not initialize tesseract",
-    "tessdata",
-)
 
 
 class OcrEngine(BaseEngine):
@@ -61,16 +55,23 @@ class OcrEngine(BaseEngine):
         parts = self._metadata_markdown(source)
 
         if self._tesseract_usable():
+            wanted = self.language(options)
+            text, used = self._run_tesseract(source, wanted)
+            markdown, empty = self._plain_assemble(parts, text)
             if metrics is not None:
                 metrics.pages_total = 1
                 metrics.ocr_backend = "tesseract"
-                metrics.ocr_language = self.language(options)
-            text = self._run_tesseract(source, options)
-            markdown, warning = self._plain_assemble(parts, text)
-            if metrics is not None:
-                metrics.ocr_pages_success = 0 if warning else 1
-                metrics.ocr_pages_empty = 1 if warning else 0
+                metrics.ocr_language = used
+                metrics.ocr_pages_success = 0 if empty else 1
+                metrics.ocr_pages_empty = 1 if empty else 0
                 metrics.ocr_pages_failed = 0
+            missing = None
+            if used != wanted:
+                missing = (
+                    f"The `{wanted}` Tesseract language data is not installed; "
+                    f"this image was read with `{used}` instead."
+                )
+            warning = " ".join(part for part in (missing, empty) if part)
             return wrap_warning(markdown, warning) if warning else markdown
 
         try:
@@ -116,8 +117,7 @@ class OcrEngine(BaseEngine):
     @staticmethod
     def language(options: dict) -> str:
         """Resolve the Tesseract language string for this conversion."""
-        value = str(options.get("ocr_lang") or DEFAULT_OCR_LANG).strip()
-        return value or DEFAULT_OCR_LANG
+        return checked_language(options.get("ocr_lang"), DEFAULT_OCR_LANG)
 
     def _metadata_markdown(self, source: Path) -> list[str]:
         try:
@@ -162,12 +162,13 @@ class OcrEngine(BaseEngine):
         out_path = workdir / "normalized.png"
         with Image.open(source) as image:
             upright = ImageOps.exif_transpose(image)
-            rgb = upright.convert("RGB")
+            rgb = to_rgb(upright)
             rgb.save(out_path, format="PNG")
             del rgb, upright
         return out_path
 
-    def _run_tesseract(self, source: Path, options: dict) -> str | None:
+    def _run_tesseract(self, source: Path, language: str) -> tuple[str, str]:
+        """``(text, language it was read with)``."""
         try:
             import pytesseract
         except ImportError as exc:
@@ -175,23 +176,17 @@ class OcrEngine(BaseEngine):
                 f"Tesseract binary detected but the pytesseract package is missing "
                 f"({exc}); run pip install pytesseract"
             ) from exc
-        prepare_tesseract(self.language(options))
-
-        language = self.language(options)
+        prepare_tesseract(language)
         try:
             with tempfile.TemporaryDirectory(prefix="doc2md_ocr_") as tmpdir:
                 normalized = self._normalized_rgb(source, Path(tmpdir))
                 try:
-                    return recognize_image(normalized, language)
+                    return recognize_image(normalized, language), language
                 except Exception as exc:
                     fallback = self._language_fallback(language, exc)
                     if fallback is None:
                         raise
-                    text = recognize_image(normalized, fallback)
-                    return (
-                        f"> The `{language}` Tesseract language data is not installed; "
-                        f"this image was read with `{fallback}` instead.\n\n{text}"
-                    )
+                    return recognize_image(normalized, fallback), fallback
         except ConversionError:
             raise
         except Exception as exc:
@@ -208,8 +203,7 @@ class OcrEngine(BaseEngine):
         tessdata should still read the English half of a document rather than
         failing the whole conversion.
         """
-        message = str(exc).lower()
-        if not any(marker in message for marker in _MISSING_LANGUAGE_MARKERS):
+        if not is_missing_language(exc):
             return None
         remaining = [
             part for part in language.split("+") if part and part.lower() != "tha"
@@ -245,14 +239,15 @@ class OcrEngine(BaseEngine):
         engine = self._get_rapidocr()
         cls = type(self)
         try:
-            with cls._rapidocr_lock:
-                raw_result, _elapsed = engine(str(source))
+            with tempfile.TemporaryDirectory(prefix="doc2md_ocr_") as tmpdir:
+                upright = self._normalized_rgb(source, Path(tmpdir))
+                with cls._rapidocr_lock:
+                    raw_result, _elapsed = engine(str(upright))
         except Exception as exc:
             raise ConversionError(f"RapidOCR failed during inference: {exc}") from exc
 
         try:
-            items = sorted(raw_result or [], key=lambda item: item[0])
-            lines = [str(item[1]).strip() for item in items if str(item[1]).strip()]
+            lines = _reading_order(raw_result or [])
         except Exception as exc:
             raise ConversionError(f"RapidOCR returned malformed output: {exc}") from exc
         return "\n".join(lines) if lines else None
@@ -271,3 +266,20 @@ class OcrEngine(BaseEngine):
             return body, note
         body = "\n".join([*parts, "## Extracted text", "", cleaned])
         return body, None
+
+
+def _reading_order(found) -> list[str]:
+    """The texts of RapidOCR's ``(box, text, score)`` items, row by row, left to right."""
+    boxes = []
+    for box, text, *_score in found:
+        if str(text).strip():
+            xs, ys = [float(point[0]) for point in box], [float(point[1]) for point in box]
+            boxes.append((min(ys), max(ys), min(xs), str(text).strip()))
+    rows: list[list[tuple]] = []
+    for item in sorted(boxes):
+        middle = (item[0] + item[1]) / 2
+        if rows and rows[-1][0][0] <= middle <= rows[-1][0][1]:
+            rows[-1].append(item)
+        else:
+            rows.append([item])
+    return [item[3] for row in rows for item in sorted(row, key=lambda item: item[2])]

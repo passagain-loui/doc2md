@@ -73,9 +73,9 @@ class QualityMetrics:
     """Lines Tesseract kept but was still shaky about (see
     ``doc2md.core.ocr_text._mark_uncertain``) - each is listed in
     ``ConversionResult.review_lines`` (the Markdown body itself stays clean),
-    and this is that list's length. Only populated for the PDF
-    scanned/mis-encoded-page OCR path; ``None`` elsewhere, same as every
-    other "not measured" field."""
+    and this is that list's length. It also counts lines that lost characters
+    when a mis-encoded PDF text layer was repaired, which are in that list too.
+    ``None`` ("not measured") when a file had neither OCR nor a repair."""
 
     def to_dict(self) -> dict:
         return asdict(self)

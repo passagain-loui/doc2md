@@ -24,15 +24,20 @@ detect truncation or a partially written file instead of ingesting it blindly.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import re
+import shutil
 import unicodedata
+import urllib.error
+import urllib.request
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
 from doc2md import __version__
+from doc2md.core.exporter import atomic_write_text
 
 # 1.1: the HTTP body's "contents" map is keyed by each document's manifest
 # "file" name (collision-free) instead of its bare name. Manifest entries are
@@ -265,13 +270,9 @@ def write_bundle(payload: BridgePayload, destination: Path | str) -> Path:
     filenames = _unique_filenames(payload.documents)
     try:
         for document, candidate in zip(payload.documents, filenames):
-            (target_dir / candidate).write_text(
-                document.markdown, encoding="utf-8", newline="\n"
-            )
+            atomic_write_text(target_dir / candidate, document.markdown)
 
-        manifest_path.write_text(
-            payload.to_json(filenames), encoding="utf-8", newline="\n"
-        )
+        atomic_write_text(manifest_path, payload.to_json(filenames))
     except OSError as exc:
         raise BridgeError(f"failed to write bundle into {target_dir}: {exc}") from exc
     return manifest_path
@@ -286,6 +287,8 @@ class FileDropTransport:
         self.inbox = Path(inbox)
 
     def send(self, payload: BridgePayload) -> str:
+        if not payload.documents:
+            raise BridgeError("nothing to export: no successful conversions in this batch")
         try:
             self.inbox.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
@@ -312,8 +315,20 @@ class FileDropTransport:
         if bundle_dir is None:
             raise BridgeError(f"could not allocate a unique bundle directory under {self.inbox}")
 
-        manifest = write_bundle(payload, bundle_dir)
+        try:
+            manifest = write_bundle(payload, bundle_dir)
+        except BridgeError:
+            shutil.rmtree(bundle_dir, ignore_errors=True)  # made above, for this bundle only
+            raise
         return f"delivered {len(payload.documents)} document(s) to {manifest.parent}"
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirected POST arrives as an empty GET, and the token would go along to
+    whatever host the answer names. The redirect itself is reported instead."""
+
+    def redirect_request(self, *args):
+        return None
 
 
 class HttpTransport:
@@ -327,9 +342,6 @@ class HttpTransport:
         self.token = token
 
     def send(self, payload: BridgePayload) -> str:
-        import urllib.error
-        import urllib.request
-
         if not payload.documents:
             raise BridgeError("nothing to send: no successful conversions in this batch")
 
@@ -350,14 +362,17 @@ class HttpTransport:
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
 
-        request = urllib.request.Request(
-            self.endpoint, data=body, headers=headers, method="POST"
-        )
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            request = urllib.request.Request(
+                self.endpoint, data=body, headers=headers, method="POST"
+            )
+            opener = urllib.request.build_opener(_NoRedirect)
+            with opener.open(request, timeout=self.timeout) as response:
                 status = response.status
+        except urllib.error.HTTPError as exc:
+            raise BridgeError(f"bridge endpoint refused the bundle: HTTP {exc.code} {exc.reason}") from exc
         except urllib.error.URLError as exc:
             raise BridgeError(f"bridge endpoint unreachable: {exc}") from exc
-        except OSError as exc:
+        except (OSError, http.client.HTTPException, ValueError) as exc:
             raise BridgeError(f"bridge transport failed: {exc}") from exc
         return f"posted {len(payload.documents)} document(s) to {self.endpoint} (HTTP {status})"

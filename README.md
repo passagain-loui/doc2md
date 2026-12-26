@@ -118,13 +118,19 @@ with the reason when something goes wrong, so nothing fails quietly:
 
 Selecting a row shows its Markdown, a Quality Summary (pages read, tables
 found, OCR outcome - see *Quality report* below), Compare Metadata
-(source/output size, page or sheet count), and a first-page thumbnail for
-PDFs and images. `Open Original` / `Open Output` launch the file in its
+(source/output size, page or sheet count). `Open Original` / `Open Output` launch the file in its
 default application; the per-row `Copy Markdown` copies just that file, while
 the toolbar's `Copy Markdown` copies the whole batch. `Send to Sandbox` writes
 an ingest bundle (see below); `Export…` writes the batch to one combined
 Markdown/text/JSON file, while `Export Each File…` writes every converted
-file to its own `.md` in a folder you choose instead of combining them.
+file to its own `.md` or `.txt` in a folder you choose instead of combining them.
+
+**Status strip and dashboard.** The strip under the file list shows the overall
+percentage, the file and OCR page being read, and one segment per file: colour and
+icon give its status, hovering gives its name and time. The `Dashboard` tab beside
+the preview sums up the finished files: outcomes, time per file, tokens, tables,
+and how many OCR pages were read, empty or failed. The animation stays still when
+Windows is set to show none.
 
 **Retry and recovery.** `Retry Failed` and `Retry Warnings` re-run only the
 matching rows in place - a retry updates its row's existing result rather

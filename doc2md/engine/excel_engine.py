@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import csv
 import datetime as _dt
+import io
+import posixpath
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -30,7 +32,7 @@ from doc2md.core.errors import ConversionCancelledError, ConversionError, Engine
 from doc2md.core.quality import EngineOutput, QualityMetrics
 from doc2md.core.router import FileKind
 from doc2md.core.tables import render_table
-from doc2md.engine.base import BaseEngine
+from doc2md.engine.base import BaseEngine, refuse_oversized_archive
 
 DEFAULT_MAX_ROWS = 10_000
 DEFAULT_SAMPLE_ROWS = 25
@@ -65,6 +67,9 @@ def format_cell_value(value, number_format: str = "General"):
         return value.isoformat()
     if isinstance(value, _dt.time):
         return value.replace(microsecond=0).isoformat()
+    number_format = number_format or "General"
+    if isinstance(value, int) and "%" in number_format:
+        value = float(value)
     if isinstance(value, float):
         if value.is_integer() and "%" not in number_format:
             return str(int(value))
@@ -86,6 +91,8 @@ _PKG_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
 MAX_MERGE_SCAN_BYTES = 300 * 1024 * 1024
 # A header block is looked for among a sheet's first rows only.
 HEADER_SEARCH_ROWS = 15
+# A merge taller than this is a category running down the data, not a header cell.
+MAX_HEADER_HEIGHT = 6
 
 Merge = tuple  # (min_row, min_col, max_row, max_col), 1-based
 
@@ -108,11 +115,16 @@ def sheet_xml_paths(source: Path) -> list[str]:
     with zipfile.ZipFile(source) as archive:
         book = ET.fromstring(archive.read("xl/workbook.xml"))
         rels = ET.fromstring(archive.read("xl/_rels/workbook.xml.rels"))
-    targets = {rel.get("Id"): rel.get("Target") for rel in rels.iter(f"{{{_PKG_REL_NS}}}Relationship")}
+    targets = {
+        rel.get("Id"): (rel.get("Target") or "").replace("\\", "/")
+        for rel in rels.iter(f"{{{_PKG_REL_NS}}}Relationship")
+        if (rel.get("Type") or "").endswith("/worksheet")  # not a chart sheet
+    }
     paths = []
     for sheet in book.iter(f"{{{_MAIN_NS}}}sheet"):
-        target = targets.get(sheet.get(f"{{{_REL_NS}}}id")) or ""
-        paths.append(target.lstrip("/") if target.startswith("/") else "xl/" + target)
+        target = targets.get(sheet.get(f"{{{_REL_NS}}}id"))
+        if target:
+            paths.append(posixpath.normpath(posixpath.join("/xl", target)).lstrip("/"))
     return paths
 
 
@@ -165,6 +177,16 @@ class ExcelEngine(BaseEngine):
     def _convert_dispatch(self, source: Path, options: dict) -> tuple[str, QualityMetrics]:
         self.validate_source(source)
         suffix = source.suffix.lower()
+        try:
+            with open(source, "rb") as handle:
+                head = handle.read(4)
+        except OSError as exc:
+            raise ConversionError(f"Unreadable spreadsheet: {source} ({exc})") from exc
+        # What the file is, not what it is called: exports are often misnamed.
+        if head == b"PK\x03\x04":
+            return self._convert_xlsx(source, options)
+        if head == b"\xd0\xcf\x11\xe0":
+            return self._convert_xls(source, options)
         if suffix == ".csv":
             return self._convert_csv(source, options)
         if suffix in (".xlsx", ".xlsm"):
@@ -192,9 +214,9 @@ class ExcelEngine(BaseEngine):
         from doc2md.core.encoding import decode_bytes
 
         text = decode_bytes(raw, prefer_encodings=tuple(encoding_pref))
-        reader = csv.reader(text.splitlines())
+        reader = csv.reader(io.StringIO(text, newline=""))
         try:
-            rows, total, exact = self._scan_rows(reader, max_rows)
+            rows, total, exact = self._scan_rows(reader, max_rows, options.get("_cancel_event"))
             del text
             truncated = total > max_rows
             if truncated:
@@ -223,11 +245,15 @@ class ExcelEngine(BaseEngine):
                 "XLSX backend missing: pip install -r requirements.txt (openpyxl)"
             ) from exc
 
+        refuse_oversized_archive(source, streamed="xl/worksheets/")
+        handle = None
         try:
-            workbook = openpyxl.load_workbook(
-                str(source), read_only=True, data_only=True
-            )
+            # An open file, not a name: openpyxl refuses an .xlsx that is called .xls.
+            handle = open(source, "rb")
+            workbook = openpyxl.load_workbook(handle, read_only=True, data_only=True)
         except Exception as exc:
+            if handle is not None:
+                handle.close()
             raise ConversionError(
                 f"Corrupted or unreadable XLSX: {source} ({exc})"
             ) from exc
@@ -250,7 +276,13 @@ class ExcelEngine(BaseEngine):
             )
             for index, sheet in enumerate(worksheets)
         ]
-        return self._render_sheets(source, sheets, options, close=workbook.close)
+
+
+        def close() -> None:
+            workbook.close()
+            handle.close()
+
+        return self._render_sheets(source, sheets, options, close=close)
 
     def _convert_xls(self, source: Path, options: dict) -> tuple[str, QualityMetrics]:
         """Legacy binary .xls, read with xlrd (cell values, formats and merges)."""
@@ -268,7 +300,11 @@ class ExcelEngine(BaseEngine):
 
         sheets = []
         for index in range(book.nsheets):
-            sheet = book.sheet_by_index(index)
+            try:
+                sheet = book.sheet_by_index(index)
+            except Exception as exc:
+                book.release_resources()
+                raise ConversionError(f"Corrupted or unreadable XLS: {source} ({exc})") from exc
             sheets.append(
                 _SheetSource(
                     title=sheet.name,
@@ -357,6 +393,10 @@ class ExcelEngine(BaseEngine):
                     )
                 )
                 parts.append("")
+        except ConversionError:
+            raise
+        except Exception as exc:
+            raise ConversionError(f"Corrupted or unreadable workbook: {source} ({exc})") from exc
         finally:
             try:
                 close()
@@ -375,9 +415,10 @@ class ExcelEngine(BaseEngine):
     @staticmethod
     def _formatted_rows(sheet):
         """Yield each row as a list of display values, trailing blanks removed."""
-        max_col = min(sheet.max_column or 1, MAX_COLUMNS)
-        for cells in sheet.iter_rows(max_col=max_col):
-            row = [format_cell_value(cell.value, cell.number_format) for cell in cells]
+        # The declared size is often missing or wrong in files other programs wrote.
+        sheet.reset_dimensions()
+        for cells in sheet.iter_rows():
+            row = [format_cell_value(cell.value, cell.number_format) for cell in cells[:MAX_COLUMNS]]
             while row and row[-1] is None:
                 row.pop()
             yield row
@@ -452,13 +493,26 @@ class ExcelEngine(BaseEngine):
         row stands alone. Returns ``None`` when there is no such block, leaving the
         plain title/header heuristic to decide.
         """
-        tall = [m for m in merges if m[2] > m[0] and m[0] <= HEADER_SEARCH_ROWS]
+        tall = [
+            m for m in merges
+            if m[0] < m[2] < m[0] + MAX_HEADER_HEIGHT and m[0] <= HEADER_SEARCH_ROWS
+        ]
         if not tall or not rows:
             return None
         start = min(m[0] for m in tall) - 1
         if start >= len(rows):
             return None
-        if sum(1 for v in rows[start] if v is not None) < MIN_HEADER_VALUES:
+
+        def values(row) -> int:
+            return sum(1 for v in row if v is not None)
+
+        if values(rows[start]) < MIN_HEADER_VALUES:
+            return None
+        # Below a complete header row a tall merge is a category of the data,
+        # unless a label next to it spans columns (a grouped header).
+        if any(values(row) >= MIN_HEADER_VALUES for row in rows[:start]) and not any(
+            m[0] - 1 == start and m[3] > m[1] for m in merges
+        ):
             return None
 
         bottom = start
@@ -466,7 +520,7 @@ class ExcelEngine(BaseEngine):
         while changed:
             changed = False
             for m in merges:
-                if start <= m[0] - 1 <= bottom and m[2] - 1 > bottom:
+                if start <= m[0] - 1 <= bottom < m[2] - 1 < start + MAX_HEADER_HEIGHT:
                     bottom = m[2] - 1
                     changed = True
         bottom = min(bottom, len(rows) - 1)
@@ -505,23 +559,32 @@ class ExcelEngine(BaseEngine):
             if values:
                 titles.append(" | ".join(values))
 
-        data = [list(row) for row in rows[bottom + 1:]]
-        offset = bottom + 1
+        return titles, [names] + ExcelEngine._repeat_merged(rows, merges, bottom + 1)
+
+    @staticmethod
+    def _repeat_merged(rows: list[list], merges, offset: int) -> list[list]:
+        """``rows[offset:]`` with each tall merge's value on every row it covers.
+
+        A merge that starts above *offset* (in the header) is left alone there and
+        filled below it: the category of a whole-column merge.
+        """
+        data = [list(row) for row in rows[offset:]]
         for m in merges:
             first = m[0] - 1
-            if m[2] <= m[0] or first < offset or first >= len(rows):
+            if m[2] <= m[0] or m[2] <= offset or first >= len(rows):
                 continue
-            value = cell(first, m[1] - 1)
+            source = rows[first]
+            value = source[m[1] - 1] if m[1] <= len(source) else None
             if value is None:
                 continue
-            for r in range(first + 1, min(m[2], len(rows))):
+            for r in range(max(first + 1, offset), min(m[2], len(rows))):
                 row = data[r - offset]
                 if len(row) < m[3]:
                     row.extend([None] * (m[3] - len(row)))
                 for c in range(m[1] - 1, m[3]):
                     if row[c] is None:
                         row[c] = value
-        return titles, [names] + data
+        return data
 
     def _split_titles(self, rows: list[list]) -> tuple[list[str], list[list]]:
         """Separate leading title rows from the table that follows them.
@@ -560,7 +623,9 @@ class ExcelEngine(BaseEngine):
         if unfolded is not None:
             titles, rows = unfolded
         else:
-            titles, rows = self._split_titles(rows)
+            titles, table_rows = self._split_titles(rows)
+            header = len(rows) - len(table_rows) + 1
+            rows = table_rows[:1] + self._repeat_merged(rows, merges, header)
         table = render_table(
             self._trim_trailing_blanks(rows), name_empty_headers=True
         )

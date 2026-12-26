@@ -453,7 +453,7 @@ def test_ocr_page_with_tables_falls_back_to_plain_when_every_table_is_empty(tmp_
     plumber_page = types.SimpleNamespace(find_tables=lambda: [_two_cells()])
 
     assert PdfEngine._ocr_page_with_tables(png, [plumber_page], 0, 1.0, "tha") == "text"
-    assert reads == ["page_1_masked.png", "page_1.png"]
+    assert reads == ["page_1.png"]
 
 
 # ------------------------------------------------------------- frame tables

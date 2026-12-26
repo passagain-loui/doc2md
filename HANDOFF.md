@@ -1,6 +1,6 @@
-# Handoff - doc2md v1.6.0
+# Handoff - doc2md v1.7.0
 
-Written 2026-10-04, updated 2026-11-09. Read this first, then README.md (what
+Written 2026-10-04, updated 2026-12-26. Read this first, then README.md (what
 the tool does) and CLAUDE.md (the release pipeline rules).
 
 > **CI note (2026-10-19):** release 1.5.4 (`5b55aeb`) failed GitHub CI in
@@ -12,16 +12,29 @@ the tool does) and CLAUDE.md (the release pipeline rules).
 
 | Item | Value |
 | --- | --- |
-| Version | 1.6.0 (built on 2026-11-30 on branch `feat/mcp`; not pushed, not merged, not installed) |
-| Last release commit | `f0b8aa5` (v1.5.7; CI green, run 42600615945); `251a765` on top records the HANDOFF update |
-| Branch | `feat/mcp` (from `main`); not pushed |
-| Remote | `origin` = https://github.com/passagain-loui/doc2md.git. Everything is committed and pushed (as of 2026-11-09); CI green |
-| Working tree | Clean. The stray unrelated "Mediplex AI Sandbox" folder (a separate git repo that had ended up sitting inside this working directory, not part of doc2md) has been deleted |
-| Regression samples | `D:\AI\OpenCode\doc2md-samples\`, outside git and confidential (copy privately only). 9 approved references, all from v1.5.7 output (run `20261109-172352`) |
-| Gate | `tools/verify.ps1` passed (EXIT_CODE 0) for 1.6.0 on 2026-11-30 at `d4ef89b`, run with the system Python right before the build |
-| 1.6.0 state | `doc2md mcp` added (`doc2md/mcp_server.py`, `tests/test_mcp_server.py`; small edit in `doc2md_exe_entry.py`), on `feat/mcp` (`bd35050`, `d4ef89b`), not pushed. Checked after the build: both built programs (`dist/doc2md/doc2md.exe mcp` and `dist/doc2md.exe mcp`) ran hidden as the server and converted made-up DOCX, XLSX and PDF files, with no window and no process left behind; LocalCore's Rust client was tried against the folder build as well. Not run before this build: `tools/regress.py` (the samples folder `D:\AI\OpenCode\doc2md-samples\` is not on this PC; 1.6.0 does not change the conversion code). Not tried: a scanned file through the server. The `.venv` lacks `xlrd` and `olefile` (one unrelated test fails there); use the system Python for the gate and the build |
-| Installer | built 2026-11-30 from the gated 1.6.0 tree (`d4ef89b`): `dist/doc2md_Setup_v1.6.0.exe` (104,393,542 bytes, SHA-256 `f514907616e3a4355f7eee76a60e799655d9e5a3c7342740815d94dacef74a9f`), `dist/doc2md.exe` (145 MB), `dist/doc2md/`. The 1.5.7 installer is still in `dist/`. All git-ignored; rebuild with `python build.py`. Nobody has installed 1.6.0 yet: the owner installs it himself |
-| Tesseract | 5.4.0 as of 2026-10-21 (see section 2 step 5 for where it lives); not re-checked this session |
+| Version | 1.7.0 on branch `feat/mcp`, on top of 1.6.0 (`doc2md mcp`). Merged into `main` and pushed on 2026-12-26 at the owner's request |
+| Remote | `origin` = https://github.com/passagain-loui/doc2md.git. `main` holds 1.7.0; `feat/mcp` holds the same commits |
+| Not part of this work | `CLAUDE.md` (modified) and `skills-lock.json` (untracked) in the working tree belong to the owner: leave them out of a doc2md commit unless told otherwise |
+| Gate | `tools/verify.ps1` passed (EXIT_CODE 0, 1,770 tests collected) for 1.7.0 on 2026-12-26, run with the system Python |
+| Installer | 1.7.0 is not built yet; `dist/doc2md_Setup_v1.6.0.exe` is the newest one. Rebuild with `python build.py` |
+| Regression samples | `D:\AI\OpenCode\doc2md-samples\`, outside git and confidential (copy privately only). **Not on this PC**, so `tools/regress.py` was not run for 1.6.0 or 1.7.0. 9 approved references, all from 1.5.7 output |
+| Tesseract | `C:\Program Files\Tesseract-OCR`, with Thai and English data |
+
+### What changed in 1.7.0
+
+- All 67 items of an outside bug report on 1.6.0 were handled; `CHANGELOG.md` lists the
+  effects, `HISTORY.md` the claims that turned out wrong or could not be reproduced.
+- New `doc2md/gui/visuals.py` (status strip, dashboard; it only draws what the window
+  gives it, see `_refresh_visuals`) and `doc2md/gui/threads.py` (threads that outlive
+  their widget).
+- New tests: `test_office_fidelity`, `test_web_flow`, `test_ocr_fidelity`,
+  `test_worker_lifetime`, `test_core_robustness`, `test_gui_lifecycle`,
+  `test_gui_visuals`, `test_build_tools`.
+
+**First thing to do on the PC that has the samples:** run `python tools/regress.py run`.
+The OCR code changed (`ocr_text.py`, `pdf_engine.py`, `ocr_engine.py`), and real Thai
+scans are the only check that the new output is as good as the approved one. Differences
+in Word, Excel and PowerPoint output are expected (links, percentages, merged cells).
 
 ### What changed in 1.5.7
 
@@ -51,38 +64,8 @@ each candidate re-verified by hand before fixing. Two confirmed and fixed:
   report the same unmapped-character count as before); re-approved by the
   user 2026-11-09, run `20261109-172352`. The other 7 samples unchanged.
 
-**Six more plausible defects were found and reported but NOT fixed** - each
-needs its own careful, isolated change (the mojibake fix alone took two
-attempts to get right):
-
-1. `PdfEngine._read_text_layer`'s per-page guard starts inside the
-   `for page in doc:` loop body, so a page that fails to *load* (not just to
-   read text from) escapes it and fails the whole document - contradicting
-   its own "one page failing must not lose the other 199" docstring.
-2. `ocr_text._splice_rescued` finds the shaky line to replace by the first
-   text match anywhere on the page, not by the rescued run's position - a
-   duplicate clean label elsewhere on the page can be deleted instead.
-3. Legacy `.doc` paragraph-mark/run-formatting positions are tracked in
-   Python string-character units, not Word's own UTF-16 code units, so a
-   non-BMP character (an emoji) desyncs every later bold/italic lookup.
-4. `pdf_engine._without_frame_tables` can discard a real small table (an
-   approval form) when a drawn checkbox inside it is itself detected as its
-   own 1-cell table.
-5. A broken progress-pipe send (parent process died) is silently swallowed
-   with no fallback stop condition - an orphaned OCR worker has nothing left
-   enforcing its timeout and can run indefinitely.
-6. `QualityMetrics.ocr_review_lines` is overwritten to count every review
-   marker (including Thai-mark repair-loss, not just OCR uncertainty),
-   contradicting its own docstring.
-
-Also confirmed but not fixed: the review-nav "‹"/"Next ›" buttons
-(`gui/main_window.py`, added 1.5.0) use plain Unicode text instead of the
-project's required `theme.make_icon()` SVG icons - a CLAUDE.md violation.
-
-Also noted outside the review itself: `Image.getdata()` (deprecated,
-removed in Pillow 14) is back - this time in `pdf_engine.py`
-(`_invert_dark_bands`, `_ink_grid`), via code added after `ocr_text.py`'s own
-1.5.4 fix for the same deprecation, in a file that fix never touched.
+The six further defects reported here, the text-only review buttons and the last uses of
+`Image.getdata()` were fixed in 1.7.0.
 
 ### What changed in 1.5.6
 
@@ -403,13 +386,24 @@ an entry headed `[x.y.z]` to **both** `CHANGELOG.md` and `HISTORY.md` (the gate'
 - OCR: `ocr_setup.py` (find/install Tesseract), `ocr_text.py` (page and poster
   reading), `ocr_diagnostics.py`, `engine/ocr_engine.py` (images).
 - PDF text repair: `core/pdf_text.py`.
-- `gui/main_window.py`, `gui/ocr_dialog.py`, `gui/theme.py` - PyQt6 app; the
+- `gui/main_window.py`, `gui/ocr_dialog.py`, `gui/visuals.py`, `gui/threads.py`,
+  `gui/theme.py` - PyQt6 app; the
   whole window accepts drops.
 - `cli/main.py` - typer CLI; default output policy is `overwrite` for the CLI
   and "Converted folder" for the GUI.
 
 ## 6. Gotchas that cost time before
 
+- **`python` on this PC is the Microsoft Store alias and fails.** `py` works. The gate and
+  the build call `python`, so put the real one first for that one process:
+  `$env:PATH = "$env:LOCALAPPDATA\Python\bin;$env:PATH"`. A gate started
+  without a usable stdin (a background job) fails every test that starts a program, with
+  `WinError 6`: pipe something into it. Do not use `.venv` for the build:
+  it lacks `xlrd` and `olefile` (the build now refuses).
+- **PyQt and threads:** connect lambdas to a worker's signals *before* `moveToThread`, and
+  never use `sender()` for a worker in another thread. An error raised in a slot ends the
+  whole test process without a message, so a missing attribute on a fake result looks
+  like a crash.
 - **Bash heredocs lose a level of backslashes on the old machine.** A patch
   script holding `"\n"` wrote a real newline into source files. Use the
   Edit/Write tools, or `chr(92)`, for anything with escape sequences, and

@@ -422,13 +422,13 @@ def test_http_transport_posts_json_with_the_bearer_token(monkeypatch):
         def __exit__(self, *exc):
             return False
 
-    def fake_urlopen(request, timeout=None):
+    def fake_open(_opener, request, timeout=None):
         captured["url"] = request.full_url
         captured["body"] = json.loads(request.data.decode("utf-8"))
         captured["headers"] = dict(request.header_items())
         return FakeResponse()
 
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", fake_open)
     transport = HttpTransport("https://sandbox.invalid/ingest", token="secret")
 
     message = transport.send(BridgePayload(documents=[doc()]))
@@ -444,10 +444,10 @@ def test_http_transport_wraps_network_errors(monkeypatch):
     import urllib.error
     import urllib.request
 
-    def fail(_request, timeout=None):
+    def fail(_opener, _request, timeout=None):
         raise urllib.error.URLError("no route to host")
 
-    monkeypatch.setattr(urllib.request, "urlopen", fail)
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", fail)
 
     with pytest.raises(BridgeError, match="unreachable"):
         HttpTransport("https://sandbox.invalid/ingest").send(

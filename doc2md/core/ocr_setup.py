@@ -18,6 +18,7 @@ Three jobs, kept separate so each is testable without touching the machine:
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -26,6 +27,8 @@ import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from doc2md.core.errors import ConversionError
 
 WINGET_ID = "UB-Mannheim.TesseractOCR"
 REQUIRED_LANGUAGES = ("eng", "tha")
@@ -42,6 +45,20 @@ KNOWN_LOCATIONS: list[Path] = [
     Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Tesseract-OCR" / "tesseract.exe",
 ]
 
+_LANGUAGES = re.compile(r"[A-Za-z0-9_]+(/[A-Za-z0-9_]+)?(\+[A-Za-z0-9_]+(/[A-Za-z0-9_]+)?)*")
+
+
+def checked_language(value, default: str) -> str:
+    """*value* (or *default*) as a Tesseract language string such as ``tha+eng``.
+
+    It becomes part of a file name and of Tesseract's command line, so anything
+    but language names joined with ``+`` is refused.
+    """
+    language = str(value or "").strip() or default
+    if not _LANGUAGES.fullmatch(language):
+        raise ConversionError(f"Not an OCR language: {language!r} (use names such as tha+eng)")
+    return language
+
 
 def user_tessdata_dir() -> Path:
     base = os.environ.get("LOCALAPPDATA") or str(Path.home() / ".local" / "share")
@@ -57,7 +74,9 @@ def find_tesseract() -> str | None:
         return None  # lets tests (and spawned workers) ignore a machine-wide install
     for candidate in KNOWN_LOCATIONS:
         try:
-            if candidate.is_file():
+            # An empty environment variable leaves a path relative to the current
+            # folder, where anyone could have put a tesseract.exe.
+            if candidate.is_absolute() and candidate.is_file():
                 return str(candidate)
         except OSError:
             continue
@@ -71,13 +90,29 @@ def _has_language(folder: Path, language: str) -> bool:
         return False
 
 
+def languages_on_disk(binary: str) -> set[str] | None:
+    """Which required languages have a data file, or ``None`` when the data
+    folder is not beside *binary*. Only a look at the disk, so the window can
+    afford it; :func:`available_languages` asks Tesseract itself."""
+    if all(_has_language(user_tessdata_dir(), name) for name in REQUIRED_LANGUAGES):
+        return set(REQUIRED_LANGUAGES)
+    folder = Path(os.environ.get("TESSDATA_PREFIX") or Path(binary).parent / "tessdata")
+    if not folder.is_dir():
+        return None
+    return {name for name in REQUIRED_LANGUAGES if _has_language(folder, name)}
+
+
+_system_prefix: str | None = None  # TESSDATA_PREFIX before doc2md pointed it at its own folder
+
+
 def prepare_tesseract(language: str = "") -> str | None:
     """Make ``pytesseract`` find the binary and, when possible, the language data.
 
     Returns the binary path, or ``None`` when Tesseract is not installed. When
     doc2md's own data folder holds every requested language, ``TESSDATA_PREFIX``
-    points there; otherwise the system default is left alone.
+    points there; otherwise it is as it was before doc2md changed it.
     """
+    global _system_prefix
     binary = find_tesseract()
     if binary is None:
         return None
@@ -91,7 +126,14 @@ def prepare_tesseract(language: str = "") -> str | None:
     wanted = [part for part in language.split("+") if part]
     folder = user_tessdata_dir()
     if wanted and all(_has_language(folder, part) for part in wanted):
+        if os.environ.get("TESSDATA_PREFIX") != str(folder):
+            _system_prefix = os.environ.get("TESSDATA_PREFIX")
         os.environ["TESSDATA_PREFIX"] = str(folder)
+    elif wanted and os.environ.get("TESSDATA_PREFIX") == str(folder):
+        if _system_prefix is None:
+            del os.environ["TESSDATA_PREFIX"]
+        else:
+            os.environ["TESSDATA_PREFIX"] = _system_prefix
     return binary
 
 

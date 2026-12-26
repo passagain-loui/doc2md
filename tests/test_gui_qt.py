@@ -21,6 +21,7 @@ from PyQt6.QtCore import QSettings  # noqa: E402
 from PyQt6.QtWidgets import QApplication  # noqa: E402
 
 from doc2md.core.bridge import MANIFEST_NAME  # noqa: E402
+from doc2md.core.converter import ConversionResult  # noqa: E402
 from doc2md.gui import theme  # noqa: E402
 from doc2md.gui.main_window import (  # noqa: E402
     STATUS_ERROR,
@@ -108,7 +109,7 @@ def test_every_button_carries_an_icon(window):
 def test_stylesheet_paints_a_dark_surface(qapp):
     assert theme.BG in theme.STYLESHEET
     assert theme.ACCENT in theme.STYLESHEET
-    assert "QProgressBar::chunk" in theme.STYLESHEET
+    assert "QTabBar::tab:selected" in theme.STYLESHEET
 
 
 # --- queue management --------------------------------------------------------
@@ -182,8 +183,8 @@ def test_batch_conversion_marks_every_row_success(window, qapp, tmp_path):
         window.file_tree.topLevelItem(i).text(COLUMN_STATUS) for i in range(len(sources))
     ]
     assert statuses == [STATUS_SUCCESS] * 3
-    assert window.progress_bar.value() == 100
-    assert window.progress_label.text() == "3 / 3"
+    assert window.status_strip.percent() == 100
+    assert window.status_strip.counts()["success"] == 3
     assert "บรรทัดแรก" in window._markdown[0]
 
 
@@ -242,18 +243,19 @@ def test_warning_result_shows_warning_status_not_success(window, qapp, tmp_path,
     source = make_txt(tmp_path, "scan.txt", "placeholder")
     window.add_paths([source])
 
-    class FakeResult:
-        success = True
-        markdown = "# scan.txt\n\n> OCR unavailable\n"
-        error = ""
-        warning = "OCR unavailable: neither Tesseract nor RapidOCR is available"
+    result = ConversionResult(
+        source=source,
+        success=True,
+        markdown="# scan.txt\n\n> OCR unavailable\n",
+        warning="OCR unavailable: neither Tesseract nor RapidOCR is available",
+    )
 
     class FakeConverter:
         def __init__(self, **kwargs):
             pass
 
         def convert_file(self, path):
-            return FakeResult()
+            return result
 
     monkeypatch.setattr("doc2md.gui.main_window.Converter", FakeConverter)
 
@@ -279,12 +281,6 @@ def test_closing_window_during_conversion_does_not_force_delete_thread(
     release = threading.Event()
     entered_conversion = threading.Event()
 
-    class SlowResult:
-        success = True
-        markdown = "# slow\n"
-        error = ""
-        warning = None
-
     class SlowConverter:
         def __init__(self, **kwargs):
             pass
@@ -292,7 +288,7 @@ def test_closing_window_during_conversion_does_not_force_delete_thread(
         def convert_file(self, path):
             entered_conversion.set()
             release.wait(timeout=10)
-            return SlowResult()
+            return ConversionResult(source=path, success=True, markdown="# slow\n")
 
     monkeypatch.setattr("doc2md.gui.main_window.Converter", SlowConverter)
     monkeypatch.setattr(

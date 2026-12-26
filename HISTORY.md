@@ -1,5 +1,37 @@
 # History
 
+## [1.7.0] - 2026-12-26 - Another AI's bug report, checked claim by claim, and two visualizers
+
+The owner brought a 67-item bug report on 1.6.0 written by another AI and asked
+whether to act on it. The important items were first run against the unchanged
+code instead of being believed: most were real. The owner then chose to fix all
+67 and to add both proposed visualizers (live strip and dashboard).
+
+Why so many at once: the test suite covered the cases its author had thought of,
+and earlier reviews had looked mainly at OCR and PDF. The Word, Excel, PowerPoint,
+HTML and RTF readers had never been reviewed as closely.
+
+Not confirmed, and recorded so nobody chases them again:
+
+- A path with a null byte does not break the MCP server on Python 3.14.
+- `report_fatal` without a console exits with code 1; it does not raise. Only the
+  message box in command-line use was real.
+- The wrap-around in `_runs_along` cost no ink in 44 real line crops. The shift was
+  still changed to one that cannot wrap.
+- Raising the timeout to 10 minutes for PDFs was on purpose. It now applies only
+  when no timeout was given.
+- The wrong-line replacement in `_splice_rescued` and the abort of the OCR dialog
+  were not reproduced; both were changed from reading the code.
+
+Found on the way: PyQt runs a lambda connected to a worker in the worker's thread
+when it is connected after `moveToThread`, so the OCR dialog touched its widgets from
+the wrong thread. `QObject.sender()` is not reliable for a worker in another thread
+either: a first version of the scan fix used it and crashed about one test run in
+twenty. Scans are now told apart by a number.
+
+Most fixes have a test that failed first; a few small ones were changed from reading the code.
+Thai OCR on real scans was not compared: the sample folder is not on this PC.
+
 ## [1.6.0] - 2026-11-30 - An MCP server so LocalCore can ask doc2md to read a file
 
 LocalCore (a separate program of the same owner) will attach files through

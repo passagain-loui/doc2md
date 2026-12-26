@@ -40,6 +40,7 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
+from doc2md.core.encoding import join_surrogates
 from doc2md.core.errors import ConversionError, EngineUnavailableError
 from doc2md.core.router import FileKind
 from doc2md.core.tables import render_table
@@ -68,6 +69,7 @@ _PAP_SPRMS = frozenset((_SPRM_IN_TABLE, _SPRM_TTP, _SPRM_ILVL, _SPRM_ISTD, _SPRM
 _CHP_SPRMS = frozenset((_SPRM_C_BOLD, _SPRM_C_ITALIC, _SPRM_C_ISTD))
 _NO_STYLE = 0x0FFF
 _MAX_PARAGRAPHS = 400_000
+_MAX_TEXT = 64_000_000  # characters: overlapping pieces of a damaged file could ask for far more
 
 
 @dataclass
@@ -137,10 +139,15 @@ def _parse_sprms(grpprl: bytes, wanted: frozenset[int] = _PAP_SPRMS) -> dict[int
         else:  # 6: variable length
             if i >= len(grpprl):
                 break
-            if opcode == 0xD608:
+            if opcode in (0xD606, 0xD608):  # table definitions: a 2-byte count, one too high
                 if i + 2 > len(grpprl):
                     break
-                size = _u16(grpprl, i) + 2
+                size = max(2, _u16(grpprl, i) + 1)
+            elif opcode == 0xC615 and grpprl[i] == 255:  # a long tab list: sized by its own counts
+                deleted = grpprl[i + 1] if i + 1 < len(grpprl) else 0
+                added_at = i + 2 + deleted * 4
+                added = grpprl[added_at] if added_at < len(grpprl) else 0
+                size = 3 + deleted * 4 + added * 3
             else:
                 size = grpprl[i] + 1
         operand = grpprl[i:i + size]
@@ -214,7 +221,7 @@ class _WordBinary:
     def _read_papx(self) -> None:
         fc_plc, lcb_plc = self._fc_lcb(13)
         plc = self.table[fc_plc:fc_plc + lcb_plc]
-        count = (lcb_plc - 4) // 8
+        count = (len(plc) - 4) // 8
         if count <= 0:
             return
         fcs = struct.unpack_from(f"<{count + 1}I", plc, 0)
@@ -225,6 +232,8 @@ class _WordBinary:
             if len(page) < 512:
                 continue
             runs = page[511]
+            if (runs + 1) * 4 + runs * 13 > 511:
+                continue  # more runs than a page can hold: damaged
             rgfc = struct.unpack_from(f"<{runs + 1}I", page, 0)
             for r in range(runs):
                 b_offset = page[(runs + 1) * 4 + r * 13]
@@ -412,15 +421,24 @@ class _WordBinary:
 
     # -------------------------------------------------------------------- text
     def text(self) -> str:
+        """The body text, one character per CP: a character outside the BMP is
+        two CPs in a .doc, so it stays a surrogate pair here (positions in the
+        file count CPs) and is merged once the document is rendered."""
         chunks: list[str] = []
+        size = 0
         for piece in self.pieces:
-            length = piece.cp_end - piece.cp_start
+            if size >= self.ccp_text:
+                break
+            length = min(piece.cp_end - piece.cp_start, self.ccp_text - size)
+            size += max(0, length)
+            if size > _MAX_TEXT:
+                raise ConversionError("document is too large to convert")
             if piece.compressed:
                 raw = self.word[piece.fc:piece.fc + length]
                 chunks.append(raw.decode("cp1252", errors="replace"))
             else:
                 raw = self.word[piece.fc:piece.fc + length * 2]
-                chunks.append(raw.decode("utf-16-le", errors="replace"))
+                chunks.append("".join(map(chr, struct.unpack(f"<{len(raw) // 2}H", raw[: len(raw) // 2 * 2]))))
         return "".join(chunks)[: self.ccp_text]
 
     def paragraph_props(self, cp: int, piece_starts: list[int]) -> tuple[dict[int, int], int]:
@@ -459,9 +477,9 @@ def _field_mask(text: str) -> list[bool]:
     return keep
 
 
-def _strip_fields(text: str) -> str:
+def _strip_fields(text: str, mask: list[bool]) -> str:
     """Keep field results, drop field instructions (``HYPERLINK ...``, ``PAGE``)."""
-    return "".join(ch for ch, keep in zip(text, _field_mask(text)) if keep)
+    return "".join(ch for ch, keep in zip(text, mask) if keep)
 
 
 _DROP = {
@@ -482,11 +500,11 @@ def _clean_inline(text: str) -> str:
 _INLINE_MAP = {"\x0b": "\n", "\x1e": "-", "\xa0": " ", "\x09": " "}
 
 
-def _clean_marked(body: str, flags: list[int]) -> tuple[list[str], list[int]]:
+def _clean_marked(body: str, mask: list[bool], flags: list[int]) -> tuple[list[str], list[int]]:
     """:func:`_strip_fields` + :func:`_clean_inline`, keeping a flag per character."""
     chars: list[str] = []
     kept: list[int] = []
-    for ch, keep, flag in zip(body, _field_mask(body), flags):
+    for ch, keep, flag in zip(body, mask, flags):
         if not keep:
             continue
         ch = _INLINE_MAP.get(ch, ch)
@@ -591,7 +609,9 @@ def _emphasize(chars: list[str], flags: list[int]) -> str:
     return "".join(out)
 
 
-def _emphasis_markdown(doc: _WordBinary, cp_start: int, cp_end: int, body: str, istd: int, plain: str) -> str:
+def _emphasis_markdown(
+    doc: _WordBinary, cp_start: int, cp_end: int, body: str, mask: list[bool], istd: int, plain: str
+) -> str:
     """The paragraph with ``**``/``*`` markers, or ``""`` to use *plain* (any problem, or nothing to mark)."""
     if not doc.formatting or not plain:
         return ""
@@ -599,7 +619,7 @@ def _emphasis_markdown(doc: _WordBinary, cp_start: int, cp_end: int, body: str, 
         flags = doc.char_flags(cp_start, cp_end, istd)
         if flags is None or len(flags) != len(body) or not any(flags):
             return ""
-        chars, kept = _clean_marked(body, flags)
+        chars, kept = _clean_marked(body, mask, flags)
         if "".join(chars) != plain or not any(kept):
             return ""
         marked = _emphasize(chars, kept)
@@ -612,22 +632,28 @@ def paragraphs_of(doc: _WordBinary) -> list[_Para]:
     raw = doc.text()
     piece_starts = [piece.cp_start for piece in doc.pieces]
     paragraphs: list[_Para] = []
+    # A field can run over several paragraphs, so its codes are found over the
+    # whole text; with an unclosed field, each paragraph on its own, or the rest
+    # of the document would count as its instructions.
+    whole = _field_mask(raw) if raw.count(_FIELD_BEGIN) == raw.count(_FIELD_END) else None
+
+    def mask_of(low: int, high: int) -> list[bool]:
+        return whole[low:high] if whole is not None else _field_mask(raw[low:high])
+
     start = 0
     for index, ch in enumerate(raw):
         if ch not in ("\r", "\x07", "\x0c"):
             continue
         body = raw[start:index]
         mark_cp = index
+        mask = mask_of(start, index)
         start = index + 1
-        if ch == "\x0c":
-            # A page break ends a page, not a paragraph; keep what precedes it.
-            if body.strip():
-                paragraphs.append(_Para(_clean_inline(_strip_fields(body))))
-            continue
+        if ch == "\x0c" and not body.strip():
+            continue  # only a page break
         props, istd = doc.paragraph_props(mark_cp, piece_starts)
         istd = props.get(_SPRM_ISTD, istd)
         in_table = bool(props.get(_SPRM_IN_TABLE, 0)) or bool(props.get(_SPRM_TTP, 0))
-        text = _clean_inline(_strip_fields(body))
+        text = _clean_inline(_strip_fields(body, mask))
         paragraphs.append(
             _Para(
                 text=text,
@@ -637,12 +663,12 @@ def paragraphs_of(doc: _WordBinary) -> list[_Para]:
                 istd=istd,
                 ilvl=props.get(_SPRM_ILVL, 0) & 0x0F,
                 ilfo=props.get(_SPRM_ILFO, 0) & 0xFFFF,
-                md=_emphasis_markdown(doc, mark_cp - len(body), mark_cp, body, istd, text),
+                md=_emphasis_markdown(doc, mark_cp - len(body), mark_cp, body, mask, istd, text),
             )
         )
         if len(paragraphs) > _MAX_PARAGRAPHS:
             raise ConversionError("document is too large to convert")
-    tail = _clean_inline(_strip_fields(raw[start:]))
+    tail = _clean_inline(_strip_fields(raw[start:], mask_of(start, len(raw))))
     if tail:
         paragraphs.append(_Para(tail))
     return paragraphs
@@ -655,6 +681,13 @@ def render_paragraphs(paragraphs: list[_Para]) -> list[str]:
     row: list[str] = []
 
     def flush_table() -> None:
+        # A table cut short has no end-of-row mark: keep what was read of its last row.
+        if any(cell_parts):
+            row.append("<br>".join(part for part in cell_parts if part))
+        cell_parts.clear()
+        if row:
+            rows.append(row[:])
+            row.clear()
         if rows:
             table = render_table(rows)
             if table:
@@ -665,15 +698,15 @@ def render_paragraphs(paragraphs: list[_Para]) -> list[str]:
         if para.in_table:
             if para.row_end:
                 if row:
-                    rows.append(row)
-                row = []
-                cell_parts = []
+                    rows.append(row[:])
+                row.clear()
+                cell_parts.clear()
                 continue
             # The first row is the Markdown header, which renders bold already.
             cell_parts.append(para.text if not rows else para.md or para.text)
             if para.ends_cell:
                 row.append("<br>".join(part for part in cell_parts if part))
-                cell_parts = []
+                cell_parts.clear()
             continue
         flush_table()
         if not para.text:
@@ -696,11 +729,19 @@ class DocEngine(BaseEngine):
 
     def convert(self, source: Path, options: dict) -> str:
         self.validate_source(source)
-        head = source.read_bytes()[:16]
+        try:
+            with open(source, "rb") as handle:
+                head = handle.read(16)
+        except OSError as exc:
+            raise ConversionError(f"Unreadable file: {source} ({exc})") from exc
         if head.startswith(b"{\\rtf"):
             from doc2md.engine.rtf import rtf_to_text
 
-            return "\n".join([f"# {source.name}", "", RTF_NOTE, "", rtf_to_text(source.read_bytes()), ""])
+            try:
+                text = rtf_to_text(source.read_bytes())
+            except (OSError, ValueError) as exc:
+                raise ConversionError(f"Corrupted or unreadable RTF: {source} ({exc})") from exc
+            return "\n".join([f"# {source.name}", "", RTF_NOTE, "", text, ""])
         if not head.startswith(OLE_MAGIC):
             raise ConversionError(f"Not a Word binary document: {source}")
         try:
@@ -738,7 +779,7 @@ class DocEngine(BaseEngine):
             ole.close()
 
         body = render_paragraphs(paragraphs)
-        text = "\n".join(body).strip()
+        text = join_surrogates("\n".join(body)).strip()
         if not text:
             pictures = document.text().count("\x01")
             if pictures:

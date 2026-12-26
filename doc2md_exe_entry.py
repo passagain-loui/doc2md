@@ -40,12 +40,14 @@ def main() -> int:
 
 
 def report_fatal(exc: Exception, argv: list) -> None:
-    """Last resort: show a dialog, except for `doc2md mcp`, which is a server and never opens a window."""
+    """Last resort: show a dialog, but only when the window was being opened. A
+    command may run in a script or as a server, where a dialog would wait forever."""
     import traceback
 
-    traceback.print_exc(file=sys.stderr)
-    if "mcp" in argv[1:]:
+    if sys.stderr is not None:  # a windowed build started without a console
+        traceback.print_exc(file=sys.stderr)
         print(f"FATAL ERROR: {exc}", file=sys.stderr)
+    if len(argv) > 1 and argv[1] != "gui":
         sys.exit(1)
     try:
         from PyQt6.QtWidgets import QApplication, QMessageBox
@@ -58,7 +60,7 @@ def report_fatal(exc: Exception, argv: list) -> None:
         )
         del qt_app
     except Exception:
-        print(f"FATAL ERROR: {exc}", file=sys.stderr)
+        pass  # no display either; the error is on stderr
     sys.exit(1)
 
 

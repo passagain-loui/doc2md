@@ -172,11 +172,15 @@ def detect(path: Path | str) -> Detection:
     if magic is not None:
         return magic
 
-    heuristic = _detect_content(head)
+    by_ext = _detect_extension(p)
+    if by_ext is not None and by_ext.kind is FileKind.CODE:
+        return by_ext  # source code may well mention "<html"
+
+    plain = by_ext is not None and by_ext.kind in (FileKind.TEXT, FileKind.CSV, FileKind.JSON)
+    heuristic = _detect_content(head, must_start=plain)
     if heuristic is not None:
         return heuristic
 
-    by_ext = _detect_extension(p)
     if by_ext is not None:
         return by_ext
 
@@ -203,13 +207,22 @@ def _detect_magic(p: Path, head: bytes) -> Detection | None:
         return Detection(FileKind.IMAGE, "image/jpeg", "magic")
     if head.startswith((b"GIF87a", b"GIF89a")):
         return Detection(FileKind.IMAGE, "image/gif", "magic")
-    if head.startswith(b"BM"):
+    if _is_bitmap(head):
         return Detection(FileKind.IMAGE, "image/bmp", "magic")
     if head.startswith((b"II*\x00", b"MM\x00*")):
         return Detection(FileKind.IMAGE, "image/tiff", "magic")
     if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
         return Detection(FileKind.IMAGE, "image/webp", "magic")
     return None
+
+
+def _is_bitmap(head: bytes) -> bool:
+    """A BMP header, not just text that starts with "BM" (BMI, BMW)."""
+    return (
+        head.startswith(b"BM")
+        and head[6:10] == b"\x00\x00\x00\x00"
+        and int.from_bytes(head[14:18], "little") in (12, 40, 52, 56, 64, 108, 124)
+    )
 
 
 def _sniff_ooxml_zip(p: Path) -> FileKind | None:
@@ -227,16 +240,20 @@ def _sniff_ooxml_zip(p: Path) -> FileKind | None:
     return None
 
 
-def _detect_content(head: bytes) -> Detection | None:
+def _detect_content(head: bytes, *, must_start: bool = False) -> Detection | None:
+    """The kind the text itself shows. With *must_start* (a file named as plain
+    text) a page or a mail must begin right away: a mention further down is text."""
     text = _try_decode_head(head)
     if text is None:
         return None
     lowered = text.lstrip().lower()
-    if "<!doctype html" in lowered or "<html" in lowered:
+    marks = ("<!doctype html", "<html")
+    if lowered.lstrip("\ufeff").startswith(marks) if must_start else any(mark in lowered for mark in marks):
         return Detection(FileKind.HTML, MIME_BY_KIND[FileKind.HTML], "heuristic")
     probe_lines = [ln.strip().lower() for ln in text.splitlines()[:40]]
     header_hits = sum(1 for ln in probe_lines if ln.startswith(_RFC822_HEADERS))
-    if header_hits >= 2:
+    begins = next((ln for ln in probe_lines if ln), "").lstrip("\ufeff").startswith(_RFC822_HEADERS)
+    if header_hits >= 2 and (begins or not must_start):
         return Detection(FileKind.EML, MIME_BY_KIND[FileKind.EML], "heuristic")
     stripped = text.lstrip("\ufeff \t\r\n")
     if stripped[:1] in ("{", "["):

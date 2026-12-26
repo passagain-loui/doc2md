@@ -22,10 +22,11 @@ from pathlib import Path
 from doc2md.core.errors import ConversionError, EngineUnavailableError
 from doc2md.core.router import FileKind
 from doc2md.core.tables import render_table
-from doc2md.engine.base import BaseEngine
+from doc2md.engine.base import BaseEngine, refuse_oversized_archive
 
 _MAX_BULLET_DEPTH = 4
-_BULLET_CHARS = "•●▪‣⁃-"
+# A typed bullet at the start of a line. A hyphen counts only before a space: "-15%" is a number.
+_BULLET_RE = re.compile(r"^\s*(?:[•●▪‣⁃]+\s*|-\s+)")
 
 
 class PptxEngine(BaseEngine):
@@ -42,6 +43,7 @@ class PptxEngine(BaseEngine):
                 "PPTX backend missing: pip install -r requirements.txt (python-pptx)"
             ) from exc
 
+        refuse_oversized_archive(source)
         try:
             presentation = Presentation(str(source))
         except Exception as exc:
@@ -78,7 +80,7 @@ class PptxEngine(BaseEngine):
                         tables.append(table_md)
                     continue
 
-                if not getattr(shape, "has_text_frame", False):
+                if not getattr(shape, "has_text_frame", False) or self._is_slide_number(shape):
                     continue
 
                 lines = self._text_frame_lines(shape.text_frame, emphasis=emphasis)
@@ -135,20 +137,25 @@ class PptxEngine(BaseEngine):
 
     @staticmethod
     def _paragraph_text(paragraph, *, emphasis: bool) -> str:
-        plain = " ".join(paragraph.text.split()).strip(_BULLET_CHARS).strip()
+        plain = " ".join(_BULLET_RE.sub("", paragraph.text).split())
         if not emphasis or not plain:
             return plain
 
         spans: list[tuple[bool, bool, str]] = []
         try:
-            for run in paragraph.runs:
-                if not run.text:
+            styles = {run._r: (bool(run.font.bold), bool(run.font.italic)) for run in paragraph.runs}
+            # Fields (dates) and line breaks are not runs, but their text counts.
+            for element in paragraph._p.content_children:
+                key = styles.get(element, (False, False))
+                text = element.text
+                if not spans:
+                    text = _BULLET_RE.sub("", text)
+                if not text:
                     continue
-                key = (bool(run.font.bold), bool(run.font.italic))
-                if spans and (spans[-1][0], spans[-1][1]) == key:
-                    spans[-1] = (key[0], key[1], spans[-1][2] + run.text)
+                if spans and spans[-1][:2] == key:
+                    spans[-1] = (*key, spans[-1][2] + text)
                 else:
-                    spans.append((key[0], key[1], run.text))
+                    spans.append((*key, text))
         except Exception:
             return plain
         if not spans:
@@ -156,6 +163,7 @@ class PptxEngine(BaseEngine):
 
         out: list[str] = []
         for bold, italic, chunk in spans:
+            lead, trail = chunk[:1].isspace(), chunk[-1:].isspace()
             body = " ".join(chunk.split())
             if not body:
                 out.append(" ")
@@ -166,10 +174,9 @@ class PptxEngine(BaseEngine):
                 body = f"**{body}**"
             elif italic:
                 body = f"*{body}*"
-            out.append(body)
+            out.append(f"{' ' if lead else ''}{body}{' ' if trail else ''}")
 
-        merged = re.sub(r"[ \t]{2,}", " ", " ".join(out)).strip()
-        merged = merged.strip(_BULLET_CHARS).strip()
+        merged = re.sub(r"[ \t]{2,}", " ", "".join(out)).strip()
         return merged or plain
 
     @staticmethod
@@ -177,8 +184,21 @@ class PptxEngine(BaseEngine):
         try:
             if not shape.is_placeholder or not shape.has_text_frame:
                 return False
-            # 0 = centre title, 13 = title on most content layouts.
-            return shape.placeholder_format.idx in (0, 13)
+            from pptx.enum.shapes import PP_PLACEHOLDER
+
+            return shape.placeholder_format.type in (
+                PP_PLACEHOLDER.TITLE, PP_PLACEHOLDER.CENTER_TITLE, PP_PLACEHOLDER.VERTICAL_TITLE,
+            )
+        except Exception:
+            return False
+
+    @staticmethod
+    def _is_slide_number(shape) -> bool:
+        """The slide-number box: the heading already says which slide it is."""
+        try:
+            from pptx.enum.shapes import PP_PLACEHOLDER
+
+            return shape.is_placeholder and shape.placeholder_format.type == PP_PLACEHOLDER.SLIDE_NUMBER
         except Exception:
             return False
 

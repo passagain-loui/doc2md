@@ -44,6 +44,9 @@ _EMPTY_TAG_RE = re.compile(
     r"</?(?:span|div|font|o:p|w:[a-z]+)\b[^>]*>", re.IGNORECASE
 )
 
+_FENCE_RE = re.compile(r"\s*(`{3,}(?=[^`]*$)|~{3,})")
+_CODE_SPAN_RE = re.compile(r"(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)")
+
 CODE = "code"
 TABLE = "table"
 PROSE = "prose"
@@ -61,10 +64,22 @@ def optimize(
     if not markdown:
         return ""
     text = strip_zero_width(markdown.replace("\r\n", "\n").replace("\r", "\n"))
-    cleaned = []
+    limit = max(1, max_blank_lines)
+    parts: list[str] = []
+    cleaned: list[str] = []
+
+    def end_text() -> None:
+        """Blank lines are collapsed around code, never inside it."""
+        if cleaned:
+            joined = _MULTI_BLANK_RE.sub("\n" * (limit + 1), "\n".join(cleaned))
+            joined = re.sub(r"\A\n+|\n+\Z", lambda run: run.group()[:limit], joined)
+            parts.append(joined)
+            cleaned.clear()
+
     for kind, chunk in split_blocks(text):
         if kind == CODE:
-            cleaned.append(chunk.rstrip("\n"))
+            end_text()
+            parts.append(chunk.rstrip("\n"))
         elif kind == TABLE:
             cleaned.append(_clean_table(chunk))
         else:
@@ -77,9 +92,21 @@ def optimize(
                     max_blank_lines=max_blank_lines,
                 )
             )
-    result = "\n".join(cleaned)
-    result = _MULTI_BLANK_RE.sub("\n" * (max(1, max_blank_lines) + 1), result)
-    return result.strip() + "\n"
+    end_text()
+    return "\n".join(parts).strip() + "\n"
+
+
+def fence_marker(line: str) -> str | None:
+    """The run of backticks or tildes that opens a code fence on *line*, if any."""
+    match = _FENCE_RE.match(line)
+    return match.group(1) if match else None
+
+
+def closes_fence(line: str, marker: str) -> bool:
+    """Whether *line* ends the fence opened with *marker*: the same character, at
+    least as many, and nothing else. A shorter fence inside is content."""
+    text = line.strip()
+    return len(text) >= len(marker) and not text.strip(marker[0])
 
 
 def strip_zero_width(text: str) -> str:
@@ -99,6 +126,7 @@ def split_blocks(markup: str) -> list[tuple[str, str]]:
     buffer: list[str] = []
     current = PROSE
     fence: list[str] | None = None
+    marker = ""
 
     def flush() -> None:
         nonlocal buffer
@@ -107,17 +135,16 @@ def split_blocks(markup: str) -> list[tuple[str, str]]:
             buffer = []
 
     for line in markup.split("\n"):
-        stripped = line.lstrip()
-        opens = stripped.startswith("```") or stripped.startswith("~~~")
-
         if fence is not None:
             fence.append(line)
-            if opens:
+            if closes_fence(line, marker):
                 parts.append((CODE, "\n".join(fence)))
                 fence = None
             continue
 
-        if opens:
+        opened = fence_marker(line)
+        if opened:
+            marker = opened
             flush()
             current = PROSE
             fence = [line]
@@ -149,11 +176,19 @@ def _clean_prose(
     max_blank_lines: int,
 ) -> str:
     if strip_styles:
+        spans: list[str] = []  # inline code is set aside: `{value:.2f}` is no CSS
+
+        def set_aside(match: re.Match) -> str:
+            spans.append(match.group())
+            return f"\x00{len(spans) - 1}\x00"
+
+        text = _CODE_SPAN_RE.sub(set_aside, text.replace("\x00", ""))
         text = _STYLE_BLOCK_RE.sub("", text)
         text = _HTML_COMMENT_RE.sub("", text)
         text = _STYLE_ATTR_RE.sub("", text)
         text = _CSS_BLOCK_RE.sub("", text)
         text = _EMPTY_TAG_RE.sub("", text)
+        text = re.sub("\x00(\\d+)\x00", lambda match: spans[int(match.group(1))], text)
 
     out_lines: list[str] = []
     last_nonempty: str | None = None

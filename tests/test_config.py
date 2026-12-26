@@ -37,7 +37,7 @@ def test_unknown_keys_and_nulls_ignored(tmp_path):
     cfg = load_config([tmp_path])
     assert "unknown_key" not in cfg
     assert cfg["stats"] is True
-    assert cfg["chunk"] == 1
+    assert cfg["chunk"] is None  # not one token per file
     assert cfg["timeout"] == DEFAULTS["timeout"]
 
 

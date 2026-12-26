@@ -86,10 +86,9 @@ def _raw_lines(page) -> list[list[Char]]:
 def find_sara_bug_fonts(doc) -> frozenset[str]:
     """Fonts in which a true sara am is a zero-width space plus U+0E33."""
     fonts: set[str] = set()
-    for index, page in enumerate(doc):
-        if index >= _SCAN_PAGES:
-            break
+    for index in range(min(len(doc), _SCAN_PAGES)):
         try:
+            page = doc[index]
             if SARA_AM not in page.get_text("text"):
                 continue
             for chars in _raw_lines(page):

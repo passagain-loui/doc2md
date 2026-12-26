@@ -35,7 +35,10 @@ def make_rapid_module(lines=None, call_error=None, init_error=None):
         def __call__(self, image_path):
             if call_error is not None:
                 raise call_error
-            result = [(i, text, 0.9) for i, text in enumerate(lines or [])]
+            result = [
+                ([[0, i * 30], [50, i * 30], [50, i * 30 + 20], [0, i * 30 + 20]], text, 0.9)
+                for i, text in enumerate(lines or [])
+            ]
             return result, 0.05
 
     module.RapidOCR = RapidOCR

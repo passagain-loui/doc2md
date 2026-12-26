@@ -23,6 +23,7 @@ import math
 import re
 import unicodedata
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from pathlib import Path
 
 from doc2md.core import review
@@ -51,6 +52,16 @@ def _pixel_values(image) -> list:
     """
     flatten = getattr(image, "get_flattened_data", None)
     return list(flatten() if flatten is not None else image.getdata())
+
+
+def to_rgb(image):
+    """*image* as RGB; a transparent background becomes white paper, not black."""
+    if image.mode in ("RGBA", "LA", "PA", "RGBa", "La") or "transparency" in image.info:
+        from PIL import Image
+
+        layer = image.convert("RGBA")
+        image = Image.alpha_composite(Image.new("RGBA", layer.size, "white"), layer)
+    return image.convert("RGB")
 
 
 def find_vertical_gutters(image) -> list[tuple[int, int]]:
@@ -165,10 +176,12 @@ RULE_MARGIN = 5  # px the erased rule is widened by, to take its blurred edges
 def _runs_along(strip, cells: int, axis: int):
     """255 where at least *cells* consecutive cells of *strip* are 255 along
     *axis* (0 = x, 1 = y), spread over the whole run."""
-    from PIL import ImageChops
+    from PIL import Image, ImageChops
 
-    def shifted(image, step):
-        return ImageChops.offset(image, step, 0) if axis == 0 else ImageChops.offset(image, 0, step)
+    def shifted(image, step):  # not ImageChops.offset: that wraps around the edge
+        moved = Image.new(image.mode, image.size, 0)
+        moved.paste(image, (step, 0) if axis == 0 else (0, step))
+        return moved
 
     both = strip
     for step in range(1, cells):
@@ -920,9 +933,9 @@ def _reread_latin_runs(
                 crop, lang="eng", config="--psm 8", output_type=tesseract.Output.DICT
             )
             words = [
-                (str(text).strip(), float(conf))
+                (text.strip(), float(conf))
                 for text, conf in zip(reread.get("text", []), reread.get("conf", []))
-                if str(text).strip()
+                if (text or "").strip()
             ]
             if len(words) != 1:
                 continue
@@ -932,16 +945,20 @@ def _reread_latin_runs(
     return found
 
 
+# A letter, digit or Thai mark: next to one of these, a match is part of a longer word.
+_WORD_CHAR = r"[\w\u0e31\u0e34-\u0e3a\u0e47-\u0e4e]"
+
+
 def _swap_run(line: str, run: str, neighbour: str, latin: str, follows: bool) -> str | None:
     """*line* with the Thai *run* next to *neighbour* replaced by *latin*, or
-    ``None`` when the line does not have that run there. Whitespace inside the
+    ``None`` when the line does not have that run there as a word of its own. Whitespace inside the
     run is ignored when matching; the abbreviation is set off from what it sits
     against by a space."""
     spaced = r"\s*".join(re.escape(char) for char in run)
     if follows:
-        match = re.search(f"({spaced})(?=\\s*{re.escape(neighbour)})", line)
+        match = re.search(f"(?<!{_WORD_CHAR})({spaced})(?=\\s*{re.escape(neighbour)})", line)
     else:
-        match = re.search(f"(?<={re.escape(neighbour)})(\\s*)({spaced})", line)
+        match = re.search(f"(?<={re.escape(neighbour)})(\\s*)({spaced})(?!{_WORD_CHAR})", line)
     if match is None:
         return None
     if follows:
@@ -1056,9 +1073,9 @@ def _reread_thai_words(band, data: dict, tesseract) -> list[tuple[str, str, str,
             )
             # Tesseract reports Thai in pieces (letters, marks): one word, many pieces
             pieces_read = [
-                (str(text).strip(), float(conf))
+                (text.strip(), float(conf))
                 for text, conf in zip(reread.get("text", []), reread.get("conf", []))
-                if str(text).strip()
+                if (text or "").strip()
             ]
             if not pieces_read:
                 continue
@@ -1351,88 +1368,125 @@ def _splice_rescued(
     same level, or a new line after the last line read above it. Lines the first
     read made inside the run, too shaky to count, are replaced.
     """
-    lines = text.split("\n")
     boxes = _line_boxes(data)
-    made: list[tuple[int, int, str, int]] = []  # (top, bottom, key, left) of rows made from runs
+    # Lines are followed as objects, never looked up by their text: two rows can
+    # read the same, and a row changes when a value joins it.
+    lines = [_TextLine(line) for line in text.split("\n")]
+    line_of = _match_lines(boxes, lines)
+    made: list[tuple[int, int, _TextLine, int]] = []  # (top, bottom, line, left) of rows made from runs
 
-    def find(key: str) -> int | None:
-        for index, existing in enumerate(lines):
-            if existing.strip() and _normalized(existing) == key:
-                return index
-        return None
+    def position(line: _TextLine) -> int | None:
+        return next((index for index, existing in enumerate(lines) if existing is line), None)
 
     for run, rows in sorted(rescued, key=lambda item: (item[0][1], item[0][0])):
         left, top, right, bottom = run
         height = bottom - top
         beside = None
-        for line in boxes:
-            overlap = min(bottom, line.bottom) - max(top, line.top)
-            if overlap >= 0.5 * min(height, line.height) and line.confidence >= RESCUE_WORD_CONFIDENCE and line.right <= left + RESCUE_PAD:
-                if beside is None or line.right > beside.right:
-                    beside = line
+        for number, box in enumerate(boxes):
+            overlap = min(bottom, box.bottom) - max(top, box.top)
+            if overlap >= 0.5 * min(height, box.height) and box.confidence >= RESCUE_WORD_CONFIDENCE and box.right <= left + RESCUE_PAD:
+                if beside is None or box.right > boxes[beside].right:
+                    beside = number
             elif (
-                line.confidence < RESCUE_WORD_CONFIDENCE
-                and top - RESCUE_PAD <= (line.top + line.bottom) / 2 <= bottom + RESCUE_PAD
-                and min(right, line.right) - max(left, line.left) >= RESCUE_REPLACE_SHARE * line.width
+                box.confidence < RESCUE_WORD_CONFIDENCE
+                and top - RESCUE_PAD <= (box.top + box.bottom) / 2 <= bottom + RESCUE_PAD
+                and min(right, box.right) - max(left, box.left) >= RESCUE_REPLACE_SHARE * box.width
             ):  # a shaky line the run covers, not a long one it merely touches
-                shaky = find(_normalized(line.text))
-                if shaky is not None:
-                    del lines[shaky]
-        previous: str | None = None
+                shaky = line_of.get(number)
+                if shaky is not None and _normalized(shaky.text) == _normalized(box.text):
+                    at = position(shaky)
+                    if at is not None:
+                        del lines[at]
+        previous: _TextLine | None = None
         for row_index, (row, confidence) in enumerate(rows):
             target = None
             first = False  # the run lies left of the row it joins: it goes in front
             if row_index == 0:
                 if beside is not None:
-                    target = find(_normalized(beside.text))
-                if target is None:
-                    for made_top, made_bottom, made_key, made_left in made:
+                    target = line_of.get(beside)
+                if target is None or position(target) is None:
+                    target = None
+                    for made_top, made_bottom, made_line, made_left in made:
                         if min(bottom, made_bottom) - max(top, made_top) >= 0.5 * min(height, made_bottom - made_top):
-                            target = find(made_key)
+                            target = made_line
                             first = left < made_left
                             break
             if target is not None:
-                old = lines[target]
-                lines[target] = f"{row}   {old}" if first else f"{old}   {row}"
-                new_key, old_key = _normalized(lines[target]), _normalized(old)
-                means[new_key] = min(means.get(old_key, confidence), confidence)
+                old = target.text
+                target.text = f"{row}   {old}" if first else f"{old}   {row}"
+                means[_normalized(target.text)] = min(means.get(_normalized(old), confidence), confidence)
                 for index, entry in enumerate(made):
-                    if entry[2] == old_key:
-                        made[index] = (entry[0], max(entry[1], bottom), new_key, min(entry[3], left))
-                previous = new_key
+                    if entry[2] is target:
+                        made[index] = (entry[0], max(entry[1], bottom), target, min(entry[3], left))
+                previous = target
                 continue
-            if previous is not None and find(previous) is not None:
-                at = find(previous) + 1
+            if previous is not None:
+                at = position(previous) + 1
             else:
-                anchors = [
-                    (line.bottom, _normalized(line.text)) for line in boxes
-                    if line.bottom <= top + RESCUE_PAD and line.confidence >= RESCUE_WORD_CONFIDENCE
-                ]
-                anchors += [(made_bottom, made_key) for _top, made_bottom, made_key, _left in made if made_bottom <= top + RESCUE_PAD]
-                at = 0
-                if anchors:
-                    found = find(max(anchors, key=lambda anchor: anchor[0])[1])
-                    at = len(lines) if found is None else found + 1
-            lines[at:at] = ["", row, ""]
+                at = _place_below(top, boxes, line_of, made, position, len(lines))
+            line = _TextLine(row)
+            lines[at:at] = [_TextLine(""), line, _TextLine("")]
             means[_normalized(row)] = confidence
-            made.append((top, bottom, _normalized(row), left))
-            previous = _normalized(row)
-    return "\n".join(lines)
+            made.append((top, bottom, line, left))
+            previous = line
+    return "\n".join(line.text for line in lines)
+
+
+@dataclass(eq=False)
+class _TextLine:
+    text: str
+
+
+def _match_lines(boxes: list[_LineBox], lines: list[_TextLine]) -> dict[int, _TextLine]:
+    """Which line of the text each box is, by its number in *boxes*.
+
+    Both list the page in the same order, so they are aligned as two sequences;
+    a line whose text was corrected after the read still lines up with its box
+    when the lines around it do."""
+    filled = [line for line in lines if line.text.strip()]
+    matcher = SequenceMatcher(
+        None, [_normalized(box.text) for box in boxes], [_normalized(line.text) for line in filled], autojunk=False
+    )
+    found: dict[int, _TextLine] = {}
+    for _tag, box_start, box_stop, line_start, line_stop in matcher.get_opcodes():
+        if box_stop - box_start == line_stop - line_start:
+            found.update(zip(range(box_start, box_stop), filled[line_start:line_stop]))
+    return found
+
+
+def _place_below(top: int, boxes, line_of, made, position, end: int) -> int:
+    """Where a new line whose run starts at *top* goes: after the nearest line
+    above it that is still there, else before the first line below it."""
+    sure = [
+        (box, line_of[number]) for number, box in enumerate(boxes)
+        if box.confidence >= RESCUE_WORD_CONFIDENCE and number in line_of and position(line_of[number]) is not None
+    ]
+    above = [(box.bottom, line) for box, line in sure if box.bottom <= top + RESCUE_PAD]
+    above += [(bottom, line) for _top, bottom, line, _left in made if bottom <= top + RESCUE_PAD]
+    if above:
+        return position(max(above, key=lambda item: item[0])[1]) + 1
+    if not any(box.bottom <= top + RESCUE_PAD and box.confidence >= RESCUE_WORD_CONFIDENCE for box in boxes):
+        return 0
+    below = [position(line) for box, line in sure if box.top >= top]
+    return min(below, default=end)
 
 
 def recognize_region(image, language: str) -> str:
     """OCR of a single, already-isolated crop (a table cell) - no panel/gutter
     splitting or line-confidence filtering, since a cell crop is already a
     small, pre-separated fragment rather than a mixed page with pictures and
-    noise to tell apart from text."""
+    noise to tell apart from text. A crop that cannot be read is empty; missing
+    language data is raised, since every other cell would fail the same way."""
     import pytesseract
 
-    prepared = prepare_for_ocr(image.convert("RGB"))
+    prepared = prepare_for_ocr(to_rgb(image))
     try:
         return normalize_thai(
             pytesseract.image_to_string(prepared, lang=language, config="--psm 6").strip()
         )
-    except Exception:
+    except Exception as exc:
+        if is_missing_language(exc):
+            raise
         return ""
 
 
@@ -1449,7 +1503,7 @@ def recognize(image_path: str | Path, language: str) -> str:
         from PIL import Image
 
         with Image.open(image_path) as opened:
-            image = opened.convert("RGB")
+            image = to_rgb(opened)
         bands = split_into_bands(image)
     except Exception:
         return normalize_thai(plain(str(image_path)))
@@ -1467,7 +1521,7 @@ def recognize(image_path: str | Path, language: str) -> str:
             try:
                 replacements = _rejoin_marks(band, data, language, pytesseract, text)
             except Exception as exc:
-                if _is_missing_language(exc):
+                if is_missing_language(exc):
                     raise
                 replacements = []
             for base_key, new_text, confidence, mark_key in replacements:
@@ -1479,7 +1533,7 @@ def recognize(image_path: str | Path, language: str) -> str:
                 try:
                     runs = _reread_latin_runs(band, data, pytesseract)
                 except Exception as exc:
-                    if _is_missing_language(exc):
+                    if is_missing_language(exc):
                         raise
                     runs = []
                 text = _apply_latin_runs(text, runs, junk, means)
@@ -1487,7 +1541,7 @@ def recognize(image_path: str | Path, language: str) -> str:
                 try:
                     words = _reread_thai_words(band, data, pytesseract)
                 except Exception as exc:
-                    if _is_missing_language(exc):
+                    if is_missing_language(exc):
                         raise
                     words = []
                 text = _apply_latin_runs(text, words, junk, means)
@@ -1496,20 +1550,20 @@ def recognize(image_path: str | Path, language: str) -> str:
                 if rescued:
                     text = _splice_rescued(text, data, rescued, means)
             except Exception as exc:
-                if _is_missing_language(exc):
+                if is_missing_language(exc):
                     raise
             junk |= _logo_noise_keys(text, means)
             text = _without_junk(text, junk)
             text = _mark_uncertain(text, means)
         except Exception as exc:
-            if _is_missing_language(exc):
+            if is_missing_language(exc):
                 raise
         if text.strip():
             pieces.append(text.strip())
     return normalize_thai("\n\n".join(pieces))
 
 
-def _is_missing_language(exc: Exception) -> bool:
+def is_missing_language(exc: Exception) -> bool:
     message = str(exc).lower()
     return any(
         marker in message
@@ -1663,7 +1717,7 @@ def recognize_image(image_path: str | Path, language: str) -> str:
         from PIL import Image, ImageOps
 
         with Image.open(image_path) as opened:
-            base = opened.convert("RGB")
+            base = to_rgb(opened)
     except Exception:
         return recognize(image_path, language)
 
@@ -1688,7 +1742,7 @@ def recognize_image(image_path: str | Path, language: str) -> str:
                 image, lang=language, config=config, output_type=pytesseract.Output.DICT
             )
         except Exception as exc:
-            if _is_missing_language(exc):
+            if is_missing_language(exc):
                 raise
             failures += 1
             continue

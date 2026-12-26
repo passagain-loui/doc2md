@@ -139,6 +139,7 @@ def _missing_requirements() -> list[str]:
 
     modules = {
         "PyQt6.QtWidgets": "PyQt6",
+        "PyQt6.QtSvg": "PyQt6",
         "pymupdf": "pymupdf",
         "pdfplumber": "pdfplumber",
         "docx": "python-docx",
@@ -146,6 +147,14 @@ def _missing_requirements() -> list[str]:
         "pptx": "python-pptx",
         "PIL": "pillow",
         "typer": "typer",
+        "rich": "rich",
+        "xlrd": "xlrd",
+        "olefile": "olefile",
+        "bs4": "beautifulsoup4",
+        "lxml": "lxml",
+        "pytesseract": "pytesseract",
+        "charset_normalizer": "charset-normalizer",
+        "pyperclip": "pyperclip",
     }
     missing = []
     for module, package in modules.items():

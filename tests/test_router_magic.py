@@ -9,7 +9,7 @@ from doc2md.core.router import FileKind, detect
 @pytest.mark.parametrize(
     "magic,mime",
     [
-        (b"BM" + b"\x00" * 40, "image/bmp"),
+        (b"BM" + b"\x00" * 12 + b"\x28" + b"\x00" * 27, "image/bmp"),
         (b"II*\x00" + b"\x00" * 40, "image/tiff"),
         (b"MM\x00*" + b"\x00" * 40, "image/tiff"),
     ],

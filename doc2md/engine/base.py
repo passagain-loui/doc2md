@@ -3,11 +3,41 @@
 from __future__ import annotations
 
 import abc
+import zipfile
 from pathlib import Path
 
 from doc2md.core.errors import ConversionError
 from doc2md.core.quality import EngineOutput
 from doc2md.core.router import FileKind
+
+# Office files are zipped XML that is parsed into memory; no real document unpacks to more than this.
+MAX_UNPACKED_XML = 512 * 1024 * 1024
+
+
+def refuse_oversized_archive(source: Path, streamed: str = "\0") -> None:
+    """Raise when the XML inside *source* is too large to parse (a "zip bomb").
+
+    Parts whose name starts with *streamed* are read row by row and not counted.
+    A file that is not a readable archive is left for the engine to report.
+    """
+    try:
+        with zipfile.ZipFile(source) as archive:
+            size = sum(
+                entry.file_size for entry in archive.infolist()
+                if entry.filename.lower().endswith((".xml", ".rels")) and not entry.filename.startswith(streamed)
+            )
+    except (OSError, zipfile.BadZipFile):
+        return
+    if size > MAX_UNPACKED_XML:
+        raise ConversionError(f"File is too large to convert once unpacked ({size:,} bytes): {source}")
+
+
+def fence_for(text: str) -> str:
+    """A code fence longer than any run of backticks in *text*."""
+    fence = "```"
+    while fence in text:
+        fence += "`"
+    return fence
 
 
 class BaseEngine(abc.ABC):

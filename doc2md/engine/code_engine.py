@@ -7,7 +7,7 @@ from pathlib import Path
 
 from doc2md.core.encoding import read_text_smart
 from doc2md.core.router import FileKind, guess_language
-from doc2md.engine.base import BaseEngine
+from doc2md.engine.base import BaseEngine, fence_for
 
 MAX_LINE_LENGTH = 10_000
 
@@ -29,9 +29,17 @@ class CodeEngine(BaseEngine):
         suffix = source.suffix.lower()
         if suffix == ".md":
             return self._passthrough_markdown(text)
-        if suffix == ".json" or (suffix == "" and text.lstrip()[:1] in ("{", "[")):
+        if suffix == ".json" or (suffix == "" and text.lstrip()[:1] in ("{", "[") and self._is_json(text)):
             return self._convert_json(source, text)
         return self._fence(source, text)
+
+    @staticmethod
+    def _is_json(text: str) -> bool:
+        try:
+            json.loads(text)
+        except (ValueError, RecursionError):
+            return False
+        return True
 
     @staticmethod
     def _passthrough_markdown(text: str) -> str:
@@ -54,17 +62,15 @@ class CodeEngine(BaseEngine):
             pretty = json.dumps(parsed, indent=2, ensure_ascii=False)
         except (ValueError, RecursionError):
             pretty = text.strip()
-            body = f"```json\n{self._clamp(pretty)}\n```"
-            return f"{header}\n\n> Warning: invalid JSON returned verbatim.\n\n{body}\n"
-        body = f"```json\n{self._clamp(pretty)}\n```"
+            header += "\n\n> Warning: invalid JSON returned verbatim."
+        fence = fence_for(pretty)
+        body = f"{fence}json\n{self._clamp(pretty)}\n{fence}"
         return f"{header}\n\n{body}\n"
 
     def _fence(self, source: Path, text: str) -> str:
         language = guess_language(source) or "text"
         title = Path(source).name
-        fence = "```"
-        while fence in text:
-            fence += "`"
+        fence = fence_for(text)
         return (
             f"# {title}\n\n"
             f"{fence}{language}\n{self._clamp(text.rstrip())}\n{fence}\n"

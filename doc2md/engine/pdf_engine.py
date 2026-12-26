@@ -28,15 +28,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from doc2md.core import review
-from doc2md.core.errors import ConversionError, EngineUnavailableError, wrap_warning
+from doc2md.core.errors import ConversionCancelledError, ConversionError, EngineUnavailableError, wrap_warning
 from doc2md.core.quality import EngineOutput, QualityMetrics
-from doc2md.core.ocr_setup import find_tesseract, prepare_tesseract
+from doc2md.core.ocr_setup import checked_language, find_tesseract, prepare_tesseract
 from doc2md.core.ocr_text import (
     count_uncertain_lines,
     join_word_pieces,
     normalize_thai,
     prepare_for_ocr,
     recognize,
+    _pixel_values,
+    is_missing_language,
     recognize_region,
 )
 from doc2md.core.pdf_text import (
@@ -196,16 +198,16 @@ def _report_progress(options: dict, current: int, total: int) -> None:
     only inside the already-spawned worker (see
     ``doc2md.core.converter._isolated_convert_entry``) - it never crosses
     the picklable-options filter, so most callers simply never find it in
-    *options* and this is a no-op. A broken pipe (parent gave up waiting) is
-    not this conversion's problem, so any send failure is swallowed.
+    *options* and this is a no-op. When the other end is gone nobody will ever
+    read the result, so the conversion stops instead of reading on for minutes.
     """
     sender = options.get("_progress_sender")
     if sender is None:
         return
     try:
         sender.send(("progress", (current, total)))
-    except Exception:
-        pass
+    except (OSError, EOFError) as exc:
+        raise ConversionCancelledError("cancelled: the program that asked for this is gone") from exc
 
 
 def _pdfplumber_available() -> bool:
@@ -294,7 +296,9 @@ def _grid_from_cell_ocr(table, page_image, scale: float, language: str) -> list[
                 box = _scaled_box(cell, scale, width, height)
                 cells_text.append(recognize_region(page_image.crop(box), language) if box else "")
             grid.append(cells_text)
-    except Exception:
+    except Exception as exc:
+        if is_missing_language(exc):
+            raise
         return None
     return grid if any(any(cell for cell in row) for row in grid) else None
 
@@ -438,7 +442,7 @@ def _invert_dark_bands(image, box) -> int:
     x0, y0, x1, y1 = box
     gray = image.crop(box).convert("L")
     width, height = gray.size
-    pixels = list(gray.getdata())
+    pixels = _pixel_values(gray)
     dark_rows = [
         sorted(pixels[row * width:(row + 1) * width])[width // 2] < TABLE_DARK_CELL_LEVEL
         for row in range(height)
@@ -495,7 +499,7 @@ def _ink_grid(ink, found) -> list[list[int]]:
     """The ink pixels (0 / 1) inside the bounding box *found* of the binary image *ink*, by row."""
     shape = ink.crop(found)
     width = shape.width
-    flat = [1 if value else 0 for value in shape.getdata()]
+    flat = [1 if value else 0 for value in _pixel_values(shape)]
     return [flat[row * width:(row + 1) * width] for row in range(shape.height)]
 
 
@@ -713,10 +717,15 @@ def _reread_short_cell(crop, language: str, scale: float) -> str:
     factor = max(1, min(TABLE_SHORT_REREAD_MAX_FACTOR, round(TABLE_SHORT_REREAD_TARGET_PX / max(1, found[3] - found[1]))))
     if factor > 1:
         tight = tight.resize((tight.width * factor, tight.height * factor), Image.LANCZOS)
-    data = pytesseract.image_to_data(
-        ImageOps.expand(tight, 10, fill=255), lang="tha", config="--psm 7",
-        output_type=pytesseract.Output.DICT,
-    )
+    try:
+        data = pytesseract.image_to_data(
+            ImageOps.expand(tight, 10, fill=255), lang="tha", config="--psm 7",
+            output_type=pytesseract.Output.DICT,
+        )
+    except Exception as exc:
+        if is_missing_language(exc):
+            raise
+        return plain
     words = []
     confidences = []
     for index, text in enumerate(data.get("text", [])):
@@ -860,6 +869,8 @@ def _grid_from_table_ocr(
         for r, row in enumerate(layout):
             cells_text = []
             for c, box in enumerate(row):
+                # What the table read saw: borders gone, dark cells inverted.
+                cell_image = crop.crop(box) if box is not None and box[2] > box[0] and box[3] > box[1] else None
                 symbol = _symbol_in_cell(gray, box, scale) if box is not None and TABLE_SYMBOL_CELLS else None
                 if box is None:
                     cells_text.append("")
@@ -871,16 +882,12 @@ def _grid_from_table_ocr(
                 elif (r, c) in words_by_cell:
                     text = _cell_text(words_by_cell[(r, c)])
                     if _needs_short_reread(text):
-                        page_box = _scaled_box(table.rows[r].cells[c], scale, width, height)
-                        alone = (
-                            _reread_short_cell(page_image.crop(page_box), language, scale) if page_box else ""
-                        )
+                        alone = _reread_short_cell(cell_image, language, scale) if cell_image else ""
                         text = alone or text
                         if stats is not None:
                             stats["reread_short"] += 1
                     elif _cell_is_doubtful(words_by_cell[(r, c)]):
-                        page_box = _scaled_box(table.rows[r].cells[c], scale, width, height)
-                        alone = recognize_region(page_image.crop(page_box), language) if page_box else ""
+                        alone = recognize_region(cell_image, language) if cell_image else ""
                         text = alone or text
                         if stats is not None:
                             stats["reread_low_confidence"] += 1
@@ -888,14 +895,13 @@ def _grid_from_table_ocr(
                 elif _cell_has_ink(gray, box):
                     if stats is not None:
                         stats["reread_ink"] += 1
-                    page_box = _scaled_box(table.rows[r].cells[c], scale, width, height)
-                    cells_text.append(
-                        recognize_region(page_image.crop(page_box), language) if page_box else ""
-                    )
+                    cells_text.append(recognize_region(cell_image, language) if cell_image else "")
                 else:
                     cells_text.append("")
             grid.append(cells_text)
-    except Exception:
+    except Exception as exc:
+        if is_missing_language(exc):
+            raise
         return _grid_from_cell_ocr(table, page_image, scale, language)
     return grid if any(any(cell for cell in row) for row in grid) else None
 
@@ -908,13 +914,15 @@ def _grid_from_table_ocr(
 # cells on one sample) is not a frame and is kept.
 FRAME_TABLE_TOLERANCE_PT = 2.0
 FRAME_TABLE_MAX_CELLS = 4
+CHECKBOX_MAX_PT = 30.0  # a lone cell up to this size is a tick box, not a table inside a frame
 
 
 def _without_frame_tables(
     tables, tolerance: float = FRAME_TABLE_TOLERANCE_PT, max_cells: int = FRAME_TABLE_MAX_CELLS
 ) -> list:
     """*tables* without any frame table: one with at most *max_cells* cells whose
-    bbox contains another table's bbox (within *tolerance* points). The order of
+    bbox contains another table's bbox (within *tolerance* points). A tick
+    box is not such a table: a small form holding one is no page frame. The order of
     the others is kept. Two tables that only overlap, a single table, and a big
     table with a small one inside it are all kept."""
 
@@ -923,6 +931,10 @@ def _without_frame_tables(
 
     def cell_count(table) -> int:
         return sum(1 for row in table.rows for cell in row.cells if cell)
+
+    def is_checkbox(table) -> bool:
+        x0, y0, x1, y1 = table.bbox
+        return cell_count(table) <= 1 and max(x1 - x0, y1 - y0) <= CHECKBOX_MAX_PT
 
     def contains(outer, inner) -> bool:
         return (
@@ -938,7 +950,9 @@ def _without_frame_tables(
         for table in tables
         if not (
             cell_count(table) <= max_cells
-            and any(other is not table and contains(table, other) for other in tables)
+            and any(
+                other is not table and not is_checkbox(other) and contains(table, other) for other in tables
+            )
         )
     ]
 
@@ -1031,6 +1045,11 @@ class PdfEngine(BaseEngine):
                         outcome, pages, tables_by_page, outside_text_by_page
                     )
                     warning = " ".join(part for part in (warning, stuck) if part) or None
+                    if metrics is not None:  # a page may have gone to full OCR just now
+                        metrics.ocr_pages_success = len(outcome.replaced)
+                if unreadable:
+                    lost = f"{unreadable} page(s) could not be read and may be missing from the output."
+                    warning = " ".join(part for part in (warning, lost) if part)
                 for index in outcome.replaced:
                     tables_by_page.pop(index + 1, None)
                 for index in outcome.replaced | outcome.touched:
@@ -1102,7 +1121,11 @@ class PdfEngine(BaseEngine):
         for index, text in enumerate(pages):
             if index in skip or len(text.strip()) >= SCANNED_TEXT_THRESHOLD:
                 continue
-            if self._image_coverage(doc[index]) >= IMAGE_ONLY_MIN_COVERAGE:
+            try:
+                page = doc[index]
+            except Exception:
+                continue  # already counted as unreadable
+            if self._image_coverage(page) >= IMAGE_ONLY_MIN_COVERAGE:
                 found.append(index)
         return found
 
@@ -1419,23 +1442,22 @@ class PdfEngine(BaseEngine):
             return recognize(png_path, language).strip()
 
         try:
-            masked_path = png_path.with_name(png_path.stem + "_masked.png")
-            _mask_table_regions(page_image, tables, scale).save(masked_path)
-            prose = recognize(masked_path, language).strip()
-
             table_blocks = []
+            read_tables = []
             for t in tables:
                 grid = _grid_from_table_ocr(t, page_image, scale, language)
                 markdown = render_table(grid) if grid else None
                 if markdown:
                     table_blocks.append(markdown)
+                    read_tables.append(t)
+            if not table_blocks:
+                return recognize(png_path, language).strip()
+            # Only a table that was read is masked: the page read is the last
+            # chance to keep the text of one that was not.
+            masked_path = png_path.with_name(png_path.stem + "_masked.png")
+            _mask_table_regions(page_image, read_tables, scale).save(masked_path)
+            prose = recognize(masked_path, language).strip()
         except Exception:
-            return recognize(png_path, language).strip()
-
-        if not table_blocks:
-            # Tables were found but every one failed to OCR into anything -
-            # the masked-prose read is missing that content for nothing;
-            # the plain whole-page read at least keeps it, flattened.
             return recognize(png_path, language).strip()
         return "\n\n".join(part for part in (prose, *table_blocks) if part)
 
@@ -1469,8 +1491,9 @@ class PdfEngine(BaseEngine):
         """
         pages: list[str] = []
         unreadable = 0
-        for page in doc:
+        for index in range(len(doc)):
             try:
+                page = doc[index]
                 if buggy or page_has_dingbat_font(page):
                     # Characters, not the page string: a symbol font's ticks and
                     # crosses are only mapped where the font of each one is known.
@@ -1564,7 +1587,10 @@ class PdfEngine(BaseEngine):
                     tables = _without_frame_tables(tables)
                     if not tables:
                         continue
-                    fitz_page = doc[index - 1] if doc is not None else None
+                    try:
+                        fitz_page = doc[index - 1] if doc is not None else None
+                    except Exception:
+                        fitz_page = None
                     lines = None
                     if fitz_page is not None and not fitz_page.rotation:
                         try:
@@ -1572,15 +1598,17 @@ class PdfEngine(BaseEngine):
                         except Exception:
                             lines = None
                     rendered = []
+                    rendered_tables = []
                     for t in tables:
                         grid = _grid_from_page_text(t, lines) if lines is not None else None
                         markdown = render_table(grid if grid is not None else _safe_extract(t))
                         if markdown:
                             rendered.append(markdown)
+                            rendered_tables.append(t)
                     if not rendered:
                         continue
                     found[index] = rendered
-                    outside_text[index] = _text_outside_tables(fitz_page, tables, buggy)
+                    outside_text[index] = _text_outside_tables(fitz_page, rendered_tables, buggy)
         except Exception:
             return found, outside_text
         return found, outside_text
@@ -1656,12 +1684,12 @@ class PdfEngine(BaseEngine):
 
         try:
             with tempfile.TemporaryDirectory(prefix="doc2md_pdfocr_") as tmpdir:
-                for index, page in enumerate(doc, start=1):
+                for index in range(1, len(doc) + 1):
                     pages_total += 1
                     _report_progress(options, index, doc.page_count)
                     png_path = Path(tmpdir) / f"page_{index}.png"
                     try:
-                        pix = page.get_pixmap(dpi=dpi)
+                        pix = doc[index - 1].get_pixmap(dpi=dpi)
                         pix.save(str(png_path))
                         del pix
                         text = self._ocr_page_with_tables(
@@ -1725,8 +1753,7 @@ class PdfEngine(BaseEngine):
 
     @staticmethod
     def _ocr_language(options: dict) -> str:
-        language = str(options.get("ocr_lang") or DEFAULT_OCR_LANG).strip()
-        return language or DEFAULT_OCR_LANG
+        return checked_language(options.get("ocr_lang"), DEFAULT_OCR_LANG)
 
     @staticmethod
     def _ocr_dpi(options: dict) -> int:

@@ -419,7 +419,7 @@ def test_a_flagged_table_row_survives_the_cleaner(monkeypatch, tmp_path):
 
     class Stub:
         name = "stub"
-        requires_process_isolation = False
+        requires_process_isolation = True  # like the real PDF and OCR engines
 
     raw = "\n".join([
         "## Page 1",
@@ -441,7 +441,7 @@ def test_a_flagged_table_row_survives_the_cleaner(monkeypatch, tmp_path):
         conv_mod, "detect", lambda p: Detection(kind=FileKind.TEXT, mime="text/plain", confidence="high")
     )
     monkeypatch.setattr(conv_mod, "get_engine", lambda kind: Stub())
-    monkeypatch.setattr(conv_mod, "_run_in_thread", lambda payload, timeout, cancel=None: output)
+    monkeypatch.setattr(conv_mod, "_run_in_process", lambda *args: output)
 
     result = Converter().convert_file(source)
 

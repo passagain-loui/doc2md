@@ -29,7 +29,7 @@ def check_version() -> int:
     import doc2md
 
     pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    match = re.search(r'^version\s*=\s*"([^"]+)"', pyproject, re.M)
+    match = re.search(r'^\[tool\.poetry\][^\[]*?^version\s*=\s*"([^"]+)"', pyproject, re.M)
     if not match:
         print("could not read version from pyproject.toml")
         return 1
@@ -48,7 +48,7 @@ def check_imports() -> int:
     import doc2md
 
     failed: list[str] = []
-    for module in pkgutil.walk_packages(doc2md.__path__, "doc2md."):
+    for module in pkgutil.walk_packages(doc2md.__path__, "doc2md.", onerror=lambda name: None):
         try:
             importlib.import_module(module.name)
         except Exception:

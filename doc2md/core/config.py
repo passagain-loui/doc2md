@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import sys
 from pathlib import Path
 
@@ -50,8 +51,8 @@ def load_config(search_paths=None, on_error=None) -> dict:
     if candidate is None:
         return _sanitize(config)
     try:
-        data = _parse_toml(candidate.read_text(encoding="utf-8"))
-    except ConfigError as exc:
+        data = _parse_toml(candidate.read_text(encoding="utf-8-sig"))
+    except (ConfigError, OSError, UnicodeError, RuntimeError) as exc:
         if on_error is not None:
             try:
                 on_error(str(exc))
@@ -88,23 +89,29 @@ def _parse_toml(text: str) -> dict:
 
 
 def _sanitize(config: dict) -> dict:
+    """Known keys with a usable value; anything else keeps its default."""
     cleaned = dict(DEFAULTS)
     for key, value in config.items():
         if key not in DEFAULTS or value is None:
             continue
         try:
-            if key in _INT_KEYS:
-                cleaned[key] = max(1, int(value))
+            if key in _BOOL_KEYS:
+                if isinstance(value, bool):  # the text "false" is not False
+                    cleaned[key] = value
+            elif isinstance(value, bool):
+                continue  # true and false are not numbers or names
+            elif key in _INT_KEYS:
+                if int(value) >= 1:
+                    cleaned[key] = int(value)
             elif key in _FLOAT_KEYS:
-                cleaned[key] = max(0.1, float(value))
-            elif key in _BOOL_KEYS:
-                cleaned[key] = bool(value)
+                if math.isfinite(float(value)):
+                    cleaned[key] = max(0.1, float(value))
             elif key in _STR_KEYS:
                 text = str(value).strip()
                 if text:
                     cleaned[key] = text
             else:
                 continue
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
     return cleaned

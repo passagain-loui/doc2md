@@ -172,16 +172,19 @@ def build_doc(paragraphs, *, compressed: bool = False, styles=None, damage: str 
     *styles* (``istd -> (sgc, istdBase, ops)``) adds a style sheet. *damage*
     breaks one formatting structure on purpose (``"fkp"``, ``"plc"``,
     ``"stsh"``) to show the text still converts."""
+    def cps(string: str) -> int:  # a .doc counts UTF-16 units, not characters
+        return len(string.encode("utf-16-le")) // 2
+
     text = ""
     spans = []
     chp_runs = []
     for body, kind, props in paragraphs:
-        start = len(text)
+        start = cps(text)
         for offset, length, ops in (props or {}).get("chp", ()):
             chp_runs.append((start + offset, start + offset + length, ops))
         text += body + ("\r" if kind == "para" else "\x07")
-        spans.append((start, len(text), kind, props or {}))
-    total = len(text)
+        spans.append((start, cps(text), kind, props or {}))
+    total = cps(text)
     text_fc = 0x400
     step = 1 if compressed else 2
     raw_text = text.encode("cp1252") if compressed else text.encode("utf-16-le")
@@ -387,6 +390,6 @@ def build_ppt(
         previous, current_edit = current_edit, len(stream)
         stream += user_edit(previous, directory_at)
 
-    current_user = _record(0x0FF6, struct.pack("<IIIHH", 0x14, 0xF3D1C4DF, current_edit, 0, 0))
+    current_user = _record(0x0FF6, struct.pack("<IIIHH", 0x14, 0xE391C05F, current_edit, 0, 0))
     return build_cfb({"PowerPoint Document": bytes(stream), "Current User": current_user})
 

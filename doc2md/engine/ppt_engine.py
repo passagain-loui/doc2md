@@ -92,6 +92,8 @@ class _NotesEntry:
     slide_id: int = 0
     texts: list[str] = field(default_factory=list)
 
+_ENCRYPTED_TOKEN = 0xF3D1C4DF  # CurrentUserAtom.headerToken of a password-protected file
+
 
 def _header(data: bytes, offset: int) -> tuple[int, int, int, int]:
     """Return ``(version, instance, type, length)`` of the record at *offset*."""
@@ -113,6 +115,7 @@ def _walk(data: bytes, start: int, end: int, depth: int = 0, recurse: bool = Tru
     if depth > _MAX_DEPTH:
         return
     offset = start
+    end = min(end, len(data))
     count = 0
     while offset + 8 <= end:
         version, instance, rec_type, length = _header(data, offset)
@@ -133,7 +136,7 @@ def _persist_offsets(data: bytes, current_user: bytes) -> tuple[dict[int, int], 
     chain: list[tuple[int, int]] = []
     doc_persist_id = 0
     seen: set[int] = set()
-    while edit_at and edit_at not in seen and edit_at + 8 <= len(data):
+    while edit_at and edit_at not in seen and edit_at + 28 <= len(data):
         seen.add(edit_at)
         _version, _instance, rec_type, _length = _header(data, edit_at)
         if rec_type != _REC_USER_EDIT:
@@ -190,7 +193,7 @@ def _slide_order(
         note: _NotesEntry | None = None
         kind = 4
         for rec_type, _instance, atom, atom_stop, _c in _walk(data, body, stop, recurse=False):
-            if rec_type == _REC_SLIDE_PERSIST:
+            if rec_type == _REC_SLIDE_PERSIST and atom_stop - atom >= 4:
                 persist_id = struct.unpack_from("<I", data, atom)[0]
                 slide_id = struct.unpack_from("<I", data, atom + 12)[0] if atom_stop - atom >= 16 else 0
                 kind = 4
@@ -201,7 +204,10 @@ def _slide_order(
                 else:
                     note = _NotesEntry(slide_id=slide_id)
                     notes_list[persist_id] = note
-            elif rec_type == _REC_TEXT_HEADER and (current is not None or note is not None):
+            elif (
+                rec_type == _REC_TEXT_HEADER and atom_stop - atom >= 4
+                and (current is not None or note is not None)
+            ):
                 kind = struct.unpack_from("<I", data, atom)[0]
             elif rec_type in (_REC_TEXT_CHARS, _REC_TEXT_BYTES):
                 text = _decode_text(rec_type, data[atom:atom_stop])
@@ -229,7 +235,7 @@ def _notes_page_text(data: bytes, notes_at: int) -> tuple[list[str], int]:
             slide_id = struct.unpack_from("<I", data, body)[0]
         elif rec_type == _REC_CLIENT_TEXTBOX:
             kind = 4
-        elif rec_type == _REC_TEXT_HEADER:
+        elif rec_type == _REC_TEXT_HEADER and stop - body >= 4:
             kind = struct.unpack_from("<I", data, body)[0]
         elif rec_type in (_REC_TEXT_CHARS, _REC_TEXT_BYTES) and kind == _NOTES_TYPE:
             text = _decode_text(rec_type, data[body:stop])
@@ -302,7 +308,7 @@ def _slide_boxes(data: bytes, slide_at: int) -> list[_TextBlock]:
     for rec_type, _instance, body, stop, _container in _walk(data, slide_at + 8, slide_at + 8 + length):
         if rec_type == _REC_CLIENT_TEXTBOX:
             kind = 4
-        elif rec_type == _REC_TEXT_HEADER:
+        elif rec_type == _REC_TEXT_HEADER and stop - body >= 4:
             kind = struct.unpack_from("<I", data, body)[0]
         elif rec_type in (_REC_TEXT_CHARS, _REC_TEXT_BYTES):
             text = _decode_text(rec_type, data[body:stop])
@@ -358,7 +364,12 @@ class PptEngine(BaseEngine):
 
     def convert(self, source: Path, options: dict) -> str:
         self.validate_source(source)
-        if not source.read_bytes()[:8] == OLE_MAGIC:
+        try:
+            with open(source, "rb") as handle:
+                head = handle.read(8)
+        except OSError as exc:
+            raise ConversionError(f"Unreadable file: {source} ({exc})") from exc
+        if head != OLE_MAGIC:
             raise ConversionError(f"Not a PowerPoint binary presentation: {source}")
         try:
             import olefile
@@ -377,7 +388,8 @@ class PptEngine(BaseEngine):
             current_user = ole.openstream("Current User").read()
             if len(current_user) < 20:
                 raise ConversionError(f"Corrupted PPT (Current User stream): {source}")
-            if b"Encrypted" in current_user[:40]:
+            token = struct.unpack_from("<I", current_user, 12)[0]
+            if token == _ENCRYPTED_TOKEN or ole.exists("EncryptedSummary"):
                 raise ConversionError(f"Password-protected PPT cannot be converted: {source}")
             try:
                 slides = slides_from_stream(data, current_user)

@@ -37,6 +37,11 @@ def read_text_smart(path: Path | str, *, prefer_encodings: tuple[str, ...] = ("u
     return strip_zero_width(text)
 
 
+def join_surrogates(text: str) -> str:
+    """Merge UTF-16 surrogate pairs into real characters; a lone half becomes U+FFFD."""
+    return text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+
+
 def strip_zero_width(text: str) -> str:
     for ch in ZERO_WIDTH:
         text = text.replace(ch, "")

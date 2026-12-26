@@ -85,7 +85,11 @@ def convert_tool(arguments: dict) -> tuple[bool, dict]:
         return _error("invalid-argument", _MSG_ONE_FILE)
     source = files[0]
     path = Path(source)
-    if not path.is_file():
+    try:
+        found = path.is_file()
+    except (OSError, ValueError):  # a name no file can have
+        found = False
+    if not found:
         return _error("file-not-found", _MSG_NOT_FOUND)
 
     cfg = load_config(search_paths=(Path.home(),))
@@ -175,14 +179,51 @@ def serve(reader, writer) -> None:
     for line in reader:
         try:
             message = json.loads(line.decode("utf-8", "replace"))
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if not isinstance(message, dict):
             continue
-        answer = handle(message)
-        if answer is not None:
-            writer.write(json.dumps(answer, ensure_ascii=False).encode("utf-8") + b"\n")
-            writer.flush()
+        try:
+            answer = handle(message)
+            data = None if answer is None else json.dumps(answer, ensure_ascii=False).encode("utf-8")
+        except Exception as exc:  # one bad request must not end the server
+            print(f"mcp: {type(exc).__name__}: {exc}", file=sys.stderr)
+            if "id" not in message:
+                continue
+            error = _reply(message["id"], error={"code": -32603, "message": "Internal error"})
+            data = json.dumps(error).encode("utf-8")
+        if data is not None:
+            try:
+                writer.write(data + b"\n")
+                writer.flush()
+            except (OSError, ValueError):
+                return  # the client is gone
+
+
+def _protocol_stream(stdout):
+    """A private copy of *stdout* for the protocol lines.
+
+    Descriptor 1 itself then points at stderr, so neither a C library nor a
+    worker process, which inherits it, can write into the protocol.
+    """
+    try:
+        number = stdout.fileno()
+    except (AttributeError, OSError, ValueError):
+        return getattr(stdout, "buffer", None)
+    private = os.fdopen(os.dup(number), "wb")
+    try:
+        os.dup2(2, number)
+    except OSError:  # no stderr
+        null = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(null, number)
+        os.close(null)
+    if sys.platform == "win32":
+        import ctypes
+        import msvcrt
+
+        # What a child process gets; a windowed build does not keep it in step.
+        ctypes.windll.kernel32.SetStdHandle(-11, ctypes.c_void_p(msvcrt.get_osfhandle(number)))
+    return private
 
 
 def main() -> int:
@@ -190,7 +231,7 @@ def main() -> int:
     if sys.stdin is None or sys.stdout is None:
         return 1
     reader = getattr(sys.stdin, "buffer", None)
-    writer = getattr(sys.stdout, "buffer", None)
+    writer = _protocol_stream(sys.stdout)
     if reader is None or writer is None:
         return 1
     # A stray print() must never reach the protocol stream.

@@ -23,10 +23,15 @@ from pathlib import Path
 from doc2md.core.errors import ConversionError, EngineUnavailableError
 from doc2md.core.router import FileKind
 from doc2md.core.tables import render_table
-from doc2md.engine.base import BaseEngine
+from doc2md.engine.base import BaseEngine, refuse_oversized_archive
 
 _HEADING_STYLE_RE = re.compile(r"(?:heading|หัวเรื่อง)\s*(\d+)", re.IGNORECASE)
 _MAX_LIST_DEPTH = 5
+# Every run of a paragraph, wherever it sits: python-docx's ``paragraph.runs``
+# skips the ones inside a hyperlink, a content control or a tracked insertion.
+_RUNS_XPATH = (
+    ".//w:r[not(ancestor::w:del) and not(ancestor::w:moveFrom) and not(ancestor::w:txbxContent)]"
+)
 
 
 class DocxEngine(BaseEngine):
@@ -38,7 +43,6 @@ class DocxEngine(BaseEngine):
         self.validate_source(source)
         try:
             import docx
-            from docx.oxml.ns import qn
             from docx.table import Table
             from docx.text.paragraph import Paragraph
         except ImportError as exc:
@@ -46,6 +50,7 @@ class DocxEngine(BaseEngine):
                 "DOCX backend missing: pip install -r requirements.txt (python-docx)"
             ) from exc
 
+        refuse_oversized_archive(source)
         try:
             document = docx.Document(str(source))
         except Exception as exc:
@@ -54,18 +59,18 @@ class DocxEngine(BaseEngine):
             ) from exc
 
         def iter_blocks():
-            for child in document.element.body.iterchildren():
-                if child.tag == qn("w:p"):
-                    yield Paragraph(child, document)
-                elif child.tag == qn("w:tbl"):
-                    yield Table(child, document)
+            for child in self._block_elements(document.element.body):
+                yield (Paragraph if child.tag.endswith("}p") else Table)(child, document)
 
+        list_formats = self._read_list_formats(document)
         emphasis = bool(options.get("inline_styles", True))
         parts: list[str] = [f"# {source.name}", ""]
         try:
             for block in iter_blocks():
                 if isinstance(block, Paragraph):
-                    line = self._paragraph_to_markdown(block, emphasis=emphasis)
+                    line = self._paragraph_to_markdown(
+                        block, emphasis=emphasis, list_formats=list_formats
+                    )
                     if line:
                         parts.append(line)
                         if line.startswith("#"):
@@ -81,10 +86,43 @@ class DocxEngine(BaseEngine):
 
         return "\n".join(parts).strip() + "\n"
 
+    @classmethod
+    def _block_elements(cls, parent):
+        """The ``w:p`` and ``w:tbl`` of *parent*, also those inside content
+        controls, tracked insertions and custom XML."""
+        for child in parent.iterchildren():
+            name = str(child.tag).rpartition("}")[2]
+            if name in ("p", "tbl"):
+                yield child
+            elif name in ("sdt", "sdtContent", "ins", "customXml", "smartTag"):
+                yield from cls._block_elements(child)
+
+    @staticmethod
+    def _read_list_formats(document) -> dict[tuple[str, str], str]:
+        """``(numId, ilvl) -> numFmt`` of the document's lists; empty if it has none."""
+        from docx.oxml.ns import qn
+
+        try:
+            numbering = document.part.numbering_part.element
+            abstracts = {
+                abstract.get(qn("w:abstractNumId")): {
+                    level.get(qn("w:ilvl")): level.find(qn("w:numFmt")).get(qn("w:val"))
+                    for level in abstract.iterfind(qn("w:lvl")) if level.find(qn("w:numFmt")) is not None
+                }
+                for abstract in numbering.iterfind(qn("w:abstractNum"))
+            }
+            return {
+                (num.get(qn("w:numId")), level): fmt
+                for num in numbering.iterfind(qn("w:num"))
+                for level, fmt in abstracts.get(num.find(qn("w:abstractNumId")).get(qn("w:val")), {}).items()
+            }
+        except Exception:
+            return {}
+
     # ------------------------------------------------------------- paragraphs
 
     @classmethod
-    def _paragraph_to_markdown(cls, paragraph, *, emphasis: bool = True) -> str:
+    def _paragraph_to_markdown(cls, paragraph, *, emphasis: bool = True, list_formats=None) -> str:
         text = cls._inline_text(paragraph, emphasis=emphasis)
         if not text:
             return ""
@@ -96,9 +134,9 @@ class DocxEngine(BaseEngine):
         if heading:
             level = min(max(int(heading.group(1)), 1), 6)
             return f"{'#' * level} {cls._plain(paragraph)}"
-        if "title" in probe or "subtitle" in probe:
-            level = 2 if "subtitle" in probe else 1
-            return f"{'#' * level} {cls._plain(paragraph)}"
+        for level, title in enumerate(("title", "subtitle"), start=1):
+            if title in (style_name, style_id):
+                return f"{'#' * level} {cls._plain(paragraph)}"
 
         compact = probe.replace(" ", "")
         numbered = cls._has_numbering(paragraph)
@@ -106,7 +144,9 @@ class DocxEngine(BaseEngine):
         if "listnumber" in compact:
             return f"{indent}1. {text}"
         if "listbullet" in compact or ("listparagraph" in compact and numbered):
-            return f"{indent}- {text}"
+            fmt = (list_formats or {}).get(cls._list_key(paragraph), "bullet")
+            marker = "1." if "listparagraph" in compact and fmt not in ("bullet", "none", "") else "-"
+            return f"{indent}{marker} {text}"
         if "quote" in probe:
             return f"> {text}"
         if "code" in probe:
@@ -122,8 +162,22 @@ class DocxEngine(BaseEngine):
             return "", ""
 
     @staticmethod
-    def _plain(paragraph) -> str:
-        return " ".join(paragraph.text.split())
+    def _runs(paragraph) -> list:
+        from docx.text.run import Run
+
+        return [Run(element, paragraph) for element in paragraph._p.xpath(_RUNS_XPATH)]
+
+    @classmethod
+    def _plain(cls, paragraph) -> str:
+        return " ".join("".join(run.text for run in cls._runs(paragraph)).split())
+
+    @staticmethod
+    def _list_key(paragraph) -> tuple[str, str]:
+        properties = paragraph._p.pPr
+        number = properties.numPr if properties is not None else None
+        if number is None or number.numId is None:
+            return "", ""
+        return str(number.numId.val), str(number.ilvl.val if number.ilvl is not None else 0)
 
     @staticmethod
     def _has_numbering(paragraph) -> bool:
@@ -157,13 +211,13 @@ class DocxEngine(BaseEngine):
         one ``**...**`` pair per run would produce marker soup that renders as
         literal asterisks rather than bold text.
         """
-        plain = " ".join(paragraph.text.split())
+        plain = cls._plain(paragraph)
         if not emphasis or not plain:
             return plain
 
         spans: list[tuple[bool, bool, str]] = []
         try:
-            for run in paragraph.runs:
+            for run in cls._runs(paragraph):
                 if not run.text:
                     continue
                 key = (bool(run.bold), bool(run.italic))
@@ -201,12 +255,20 @@ class DocxEngine(BaseEngine):
 
     # ----------------------------------------------------------------- tables
 
-    @staticmethod
-    def _table_to_markdown(table) -> str:
+    @classmethod
+    def _table_to_markdown(cls, table) -> str:
+        from docx.text.paragraph import Paragraph
+
+        def cell_text(cell) -> str:
+            return "\n".join(
+                "".join(run.text for run in cls._runs(Paragraph(element, cell)))
+                for element in cls._block_elements(cell._tc) if element.tag.endswith("}p")
+            )
+
         rows: list[list[str]] = []
         for row in table.rows:
             # row.cells resolves horizontal merges by repeating the same cell,
             # which is exactly what keeps the column count stable.
             # Cells are handed over raw: render_table escapes exactly once.
-            rows.append([cell.text for cell in row.cells])
+            rows.append([cell_text(cell) for cell in row.cells])
         return render_table(rows)

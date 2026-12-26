@@ -3,18 +3,19 @@
 Splitting priority: top-level headers (`#`..`##` start new chunks) -> blank-line
 paragraphs -> sentence boundaries -> lines -> words. Fenced code blocks are
 atomic: an oversized fence is re-sliced and each slice re-wrapped in a balanced
-```-pair so no chunk ever leaves an open fence.
+pair of its own fence so no chunk ever leaves an open fence.
 """
 
 from __future__ import annotations
 
 import re
+import unicodedata
 
+from doc2md.core.cleaner import closes_fence, fence_marker
 from doc2md.core.tokens import estimate_tokens
 
 _HEADER_RE = re.compile(r"^#{1,6}\s")
 _SENTENCE_RE = re.compile(r"(?<=[.!?])\s+")
-_FENCE_RE = re.compile(r"^\s*(```|~~~)")
 
 
 def chunk_markdown(markdown: str, max_tokens: int, counter=None) -> list[str]:
@@ -42,9 +43,14 @@ def _pack_units(units: list[str], budget: int, measure) -> list[str]:
                     for ln in held.splitlines()
                     if ln.strip()
                 ):
-                    pieces = _split_unit(unit, budget, measure)
-                    if pieces:
-                        pieces[0] = (_join(current) + "\n\n" + pieces[0]).strip()
+                    heading = _join(current)
+                    room = budget - measure(heading + "\n\n")
+                    if room >= budget // 2:
+                        pieces = _split_unit(unit, room, measure)
+                        if pieces:
+                            pieces[0] = (heading + "\n\n" + pieces[0]).strip()
+                    else:  # a heading that long gets a chunk of its own
+                        pieces = [heading, *_split_unit(unit, budget, measure)]
                     chunks.extend(pieces)
                     current, current_cost = [], 0
                     continue
@@ -74,7 +80,7 @@ def _join_sentences(parts: list[str]) -> str:
 
 
 def _split_unit(unit: str, budget: int, measure) -> list[str]:
-    if unit.lstrip().startswith("```"):
+    if fence_marker(unit.split("\n", 1)[0]):
         return _split_fenced(unit, budget, measure)
     paragraphs = [p for p in re.split(r"\n\s*\n", unit) if p.strip()]
     if len(paragraphs) <= 1:
@@ -126,7 +132,16 @@ def _split_by_words(text: str, budget: int, measure) -> list[str]:
     tokens: list[str] = []
     for word in words:
         while measure(word) > budget and len(word) > 1:
-            cut = max(1, len(word) // 2)
+            low, high = 1, len(word) - 1  # the longest start of the word that fits
+            while low < high:
+                middle = (low + high + 1) // 2
+                if measure(word[:middle]) <= budget:
+                    low = middle
+                else:
+                    high = middle - 1
+            cut = low
+            while cut > 1 and unicodedata.category(word[cut]) == "Mn":
+                cut -= 1  # a Thai vowel or tone mark stays with its letter
             head, word = word[:cut], word[cut:]
             tokens.append(head)
         tokens.append(word)
@@ -155,8 +170,8 @@ def _accumulate(items: list[str], budget: int, measure, *, joiner) -> list[str]:
 def _split_fenced(unit: str, budget: int, measure) -> list[str]:
     lines = unit.splitlines()
     opener = lines[0]
-    closer = "```"
-    body = [ln for ln in lines[1:] if ln.strip() != closer]
+    closer = fence_marker(opener)
+    body = lines[1:-1] if len(lines) > 1 and closes_fence(lines[-1], closer) else lines[1:]
     overhead = measure(opener) + 1 + measure(closer)
     inner_budget = max(4, budget - overhead - 1)
     groups = _accumulate([ln for ln in body], inner_budget, measure,
@@ -177,19 +192,19 @@ def _logical_blocks(markdown: str) -> list[str]:
                 blocks.append(text)
             prose.clear()
 
-    in_fence = False
+    marker = None
     fence_buffer: list[str] = []
     for line in markdown.splitlines():
-        if not in_fence and _FENCE_RE.match(line):
+        if marker is None and fence_marker(line):
             flush_prose()
             fence_buffer = [line]
-            in_fence = True
-        elif in_fence:
+            marker = fence_marker(line)
+        elif marker is not None:
             fence_buffer.append(line)
-            if line.strip().startswith(("```", "~~~")):
+            if closes_fence(line, marker):
                 blocks.append("\n".join(fence_buffer))
                 fence_buffer = []
-                in_fence = False
+                marker = None
         elif _HEADER_RE.match(line) and any(ln.strip() for ln in prose):
             flush_prose()
             prose.append(line)

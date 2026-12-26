@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import sys
 from pathlib import Path
 import os
@@ -11,7 +12,7 @@ import typer
 
 from doc2md import __version__
 from doc2md.core.chunker import chunk_markdown
-from doc2md.core.config import load_config
+from doc2md.core.config import DEFAULTS, load_config
 from doc2md.core.converter import Converter, ConversionResult
 from doc2md.core.exporter import (
     OutputPolicy,
@@ -41,21 +42,21 @@ SUPPORTED_SUFFIXES = frozenset(EXTENSION_KINDS) | frozenset(IMAGE_EXTENSIONS) | 
 
 
 def _effective_policy(
-    requested: Optional[OutputPolicy], source: Path, directory: Path, written: set[str]
+    requested: Optional[OutputPolicy], source: Path, directory: Path, written: set[str], parts: int = 0
 ) -> OutputPolicy:
     """The policy for one document when ``--output-policy`` was not given.
 
     Re-running refreshes the existing output, so the default is ``overwrite``.
     It must never destroy another document of the same run, so a name this run
     already wrote - two ``report.*`` files from different folders sharing one
-    ``--output`` - is numbered instead. A ``.md`` source converted beside
+    ``--output``, or one of its *parts* chunk files - is numbered instead. A ``.md`` source converted beside
     itself would target its own path, which ``overwrite`` refuses, so that case
     is numbered too.
     """
     if requested is not None:
         return requested
-    candidate = os.path.normcase(str((directory / f"{source.stem}.md").resolve()))
-    if candidate in written:
+    names = [f"{source.stem}.md", *(f"{source.stem}.part{number:03d}.md" for number in range(1, parts + 1))]
+    if any(os.path.normcase(str((directory / name).resolve())) in written for name in names):
         return OutputPolicy.UNIQUE
     if source.suffix.lower() == ".md" and directory.resolve() == source.parent.resolve():
         return OutputPolicy.UNIQUE
@@ -149,7 +150,7 @@ def _expand_targets(inputs: List[Path], *, output: Optional[Path] = None) -> Lis
     output_root = output.resolve() if output else None
 
     def _push(path: Path) -> None:
-        key = str(path.resolve()).lower()
+        key = os.path.normcase(str(path.resolve()))
         if key not in seen:
             seen.add(key)
             targets.append(path)
@@ -157,11 +158,11 @@ def _expand_targets(inputs: List[Path], *, output: Optional[Path] = None) -> Lis
     for item in inputs:
         text = str(item)
         if any(ch in text for ch in "*?"):
-            pattern_path = Path(text)
-            base = pattern_path.parent if pattern_path.is_absolute() else Path()
-            matches = sorted(base.glob(pattern_path.name if pattern_path.is_absolute() else text))
+            parts = item.parts
+            first = next(i for i, part in enumerate(parts) if "*" in part or "?" in part)
+            matches = sorted(Path(*parts[:first]).glob("/".join(parts[first:])))
             if not matches:
-                typer.secho(f"Pattern matched nothing: {text}", fg=typer.colors.RED)
+                typer.secho(f"Pattern matched nothing: {text}", fg=typer.colors.RED, err=True)
             for match in matches:
                 if match.is_file():
                     _push(match)
@@ -263,6 +264,8 @@ def convert(
 ):
     """Convert one or many documents into Markdown."""
     resolved_inputs = _validate_nonempty_inputs(inputs)
+    # With --stdout only the Markdown goes there, so it can be piped on.
+    say = functools.partial(typer.secho, err=stdout)
 
     config_warning = []
 
@@ -271,12 +274,16 @@ def convert(
 
     cfg = load_config(on_error=_warn)
     if config_warning and not quiet:
-        typer.secho(
+        say(
             f"ignoring unreadable config ({config_warning[0]}); using defaults.",
             fg=typer.colors.YELLOW,
         )
 
-    effective_timeout = timeout if timeout is not None else float(cfg["timeout"])
+    effective_timeout = timeout
+    if timeout is None and cfg["timeout"] != DEFAULTS["timeout"]:
+        # The default written out in doc2md.toml (as the README shows it) is not a
+        # wish to stop a scan after a minute; None lets OCR take the time it needs.
+        effective_timeout = float(cfg["timeout"])
     effective_max_rows = max_rows if max_rows is not None else int(cfg["max_rows"])
     effective_copy = copy if copy is not None else bool(cfg["default_copy"])
     effective_stats = stats if stats is not None else bool(cfg["stats"])
@@ -302,14 +309,14 @@ def convert(
     )
     targets = _expand_targets(resolved_inputs, output=output)
     if not targets:
-        typer.secho("No input files found.", fg=typer.colors.RED)
+        say("No input files found.", fg=typer.colors.RED)
         raise typer.Exit(code=2)
 
     if output is not None and not quiet:
         output_root = output.resolve()
         for item in resolved_inputs:
             if item.is_dir() and _is_within(output_root, item.resolve()):
-                typer.secho(
+                say(
                     f"Note: --output {output} is inside the input folder {item} "
                     "(already excluded from this run's own scan).",
                     fg=typer.colors.YELLOW,
@@ -321,9 +328,11 @@ def convert(
     iterator = enumerate(targets, start=1)
     if not quiet:
         try:
+            from rich.console import Console
             from rich.progress import track
 
-            iterator = enumerate(track(targets, description="Converting..."), start=1)
+            console = Console(stderr=True) if stdout else None
+            iterator = enumerate(track(targets, description="Converting...", console=console), start=1)
         except ImportError:
             pass
 
@@ -340,7 +349,7 @@ def convert(
                 status_word, detail = "WARN", f" -> {result.warning}"
             else:
                 status_word, detail = "OK ", ""
-            typer.echo(f"[{index}/{total}] {status_word} {target.name}{detail}")
+            say(f"[{index}/{total}] {status_word} {target.name}{detail}")
 
     failures = [r for r in results if r.success is False]
     successes = [r for r in results if r.success]
@@ -378,7 +387,8 @@ def convert(
                     source=result.source,
                     directory=directory,
                     policy=_effective_policy(
-                        output_policy, result.source, directory, written_this_run
+                        output_policy, result.source, directory, written_this_run,
+                        parts=len(chunk_pieces or ()),
                     ),
                     main_suffix=".md",
                     main_content=result.markdown,
@@ -401,7 +411,7 @@ def convert(
                 result.error = f"partial output only - could not write full output set: {exc}"
                 output_paths[id(result)] = exc.written_paths[0]
                 if not quiet:
-                    typer.secho(f"FAIL {result.source.name} -> {result.error}", fg=typer.colors.RED)
+                    say(f"FAIL {result.source.name} -> {result.error}", fg=typer.colors.RED)
                 continue
             except (OSError, OutputPolicyError) as exc:
                 # Mutate the SAME ConversionResult object referenced in
@@ -414,7 +424,7 @@ def convert(
                 result.success = False
                 result.error = f"could not write output: {exc}"
                 if not quiet:
-                    typer.secho(f"FAIL {result.source.name} -> {result.error}", fg=typer.colors.RED)
+                    say(f"FAIL {result.source.name} -> {result.error}", fg=typer.colors.RED)
                 continue
             written += 1
             part_count += len(chunk_paths)
@@ -431,7 +441,7 @@ def convert(
     if effective_copy:
         payload = "\n\n---\n\n".join(r.markdown for r in successes)
         if not successes or not payload.strip():
-            typer.echo("Nothing to copy")
+            say("Nothing to copy")
         else:
             from doc2md.core.clipboard import copy_text
 
@@ -440,14 +450,14 @@ def convert(
                 suffix = " (concatenated)" if len(successes) > 1 else ""
                 clipboard_note = " [clipboard]"
                 if not quiet:
-                    typer.echo(f"Copied Markdown to clipboard{suffix}.")
+                    say(f"Copied Markdown to clipboard{suffix}.")
             else:
-                typer.secho(f"Clipboard error: {message}", fg=typer.colors.RED)
+                say(f"Clipboard error: {message}", fg=typer.colors.RED)
 
     if effective_stats:
         table = render_table(build_rows(results))
         if table.strip():
-            typer.echo(table)
+            say(table)
 
     tokens_total = sum(r.token_estimate for r in successes)
     warned = [r for r in successes if r.warning]
@@ -463,7 +473,7 @@ def convert(
             f"Done: {len(successes)} converted{warn_note}, {len(failures)} failed, "
             f"{written} file(s) written{chunk_note}, ~{tokens_total:,} tokens produced."
         )
-    typer.secho(
+    say(
         summary + clipboard_note,
         fg=typer.colors.GREEN if not failures and not warned else typer.colors.YELLOW,
     )
@@ -476,13 +486,13 @@ def convert(
         try:
             write_report_atomic(entries, report)
         except OSError as exc:
-            typer.secho(
+            say(
                 f"Error: could not write quality report to {report}: {exc}",
                 fg=typer.colors.RED,
             )
             raise typer.Exit(code=1)
         if not quiet:
-            typer.echo(f"Quality report written to {report}")
+            say(f"Quality report written to {report}")
 
     if failures and not ignore_errors:
         raise typer.Exit(code=1)
@@ -559,7 +569,10 @@ def bridge_command(
     ocr_lang: str = typer.Option(
         DEFAULT_OCR_LANG, "--ocr-lang", help="Tesseract language string for OCR."
     ),
-    timeout: float = typer.Option(60.0, "--timeout", "-t", min=0.1),
+    timeout: Optional[float] = typer.Option(
+        None, "--timeout", "-t", min=0.1,
+        help="Hard per-file conversion timeout in seconds; also the limit for --endpoint.",
+    ),
     include_warnings: bool = typer.Option(
         False, "--include-warnings",
         help="Send documents whose conversion only produced a warning "
@@ -573,6 +586,13 @@ def bridge_command(
     from doc2md.core.bridge import BridgeError, FileDropTransport, HttpTransport, payload_from_results
 
     resolved_inputs = _validate_nonempty_inputs(inputs)
+    try:
+        transport = (
+            HttpTransport(endpoint, timeout=timeout or 60.0, token=token) if endpoint else FileDropTransport(inbox)
+        )
+    except BridgeError as exc:
+        typer.secho(f"Bridge failed: {exc}", fg=typer.colors.RED)
+        raise typer.Exit(code=1)
 
     converter = Converter(timeout=timeout, options={"ocr_lang": ocr_lang})
     targets = _expand_targets(resolved_inputs, output=inbox)
@@ -600,7 +620,6 @@ def bridge_command(
                 )
 
     payload = payload_from_results(results, include_warnings=include_warnings)
-    transport = HttpTransport(endpoint, timeout=timeout, token=token) if endpoint else FileDropTransport(inbox)
     try:
         message = transport.send(payload)
     except BridgeError as exc:

@@ -244,7 +244,10 @@ class TestConcurrency:
             def __call__(self, image_path):
                 with lock:
                     calls.append(image_path)
-                return [(0, "LINE A"), (1, "LINE B")], 0.01
+                return [
+                    ([[0, y], [50, y], [50, y + 10], [0, y + 10]], text)
+                    for y, text in ((0, "LINE A"), (15, "LINE B"))
+                ], 0.01
 
         module = types.ModuleType("rapidocr_onnxruntime")
         module.RapidOCR = RapidOCR

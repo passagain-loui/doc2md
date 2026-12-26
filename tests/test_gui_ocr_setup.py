@@ -116,11 +116,15 @@ def test_show_ocr_diagnostics_opens_a_dialog_without_crashing(window, monkeypatc
         def exec(self):
             opened["executed"] = True
 
+        def deleteLater(self):
+            opened["released"] = True
+
     monkeypatch.setattr(gui_main_window, "OcrDiagnosticsDialog", _FakeDialog)
     window.show_ocr_diagnostics()
 
     assert opened.get("created")
     assert opened.get("executed")
+    assert opened.get("released")
 
 
 def test_dialog_shows_checking_state_immediately_not_frozen(qapp):

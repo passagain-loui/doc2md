@@ -30,11 +30,21 @@ function Invoke-Check {
     Write-Host ""
     Write-Host "=== $Name ===" -ForegroundColor Cyan
 
-    & $Body
-    $code = $LASTEXITCODE
+    # Cleared first: a command that cannot even start leaves the exit code of
+    # the check before it, which would count as a pass.
+    $global:LASTEXITCODE = $null
+    $ok = $false
+    try {
+        & $Body
+        $ok = $?
+    } catch {
+        Write-Host $_ -ForegroundColor Red
+    }
+    $code = $global:LASTEXITCODE
 
-    if ($code -ne 0) {
-        Write-Host "VALIDATION FAILED: $Name (exit $code)" -ForegroundColor Red
+    if ((-not $ok) -or ($null -eq $code) -or ($code -ne 0)) {
+        $shown = if ($null -eq $code) { 'did not run' } else { "exit $code" }
+        Write-Host "VALIDATION FAILED: $Name ($shown)" -ForegroundColor Red
         $script:failures.Add($Name)
     } else {
         Write-Host "PASS: $Name" -ForegroundColor Green

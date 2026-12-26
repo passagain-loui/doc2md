@@ -9,7 +9,7 @@ on the GUI thread, which would freeze the whole application while it runs.
 
 from __future__ import annotations
 
-from PyQt6.QtCore import QObject, QThread, pyqtSignal
+from PyQt6.QtCore import QObject, Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtWidgets import (
     QDialog,
@@ -24,6 +24,7 @@ from PyQt6.QtWidgets import (
 
 from doc2md.core.ocr_diagnostics import OcrDiagnostics, diagnose
 from doc2md.core.ocr_setup import SetupResult, install_ocr
+from doc2md.gui.threads import let_finish
 
 CHECKING_MESSAGE = "Checking OCR backends…"
 
@@ -89,6 +90,7 @@ class OcrDiagnosticsDialog(QDialog):
         self._request_id = 0
         self._closed = False
         self._installing = False
+        self._install_summary = ""  # shown above the check that follows an install
         self._install_thread: QThread | None = None
         self._install_worker: _InstallWorker | None = None
 
@@ -135,14 +137,21 @@ class OcrDiagnosticsDialog(QDialog):
 
         self.message_label.setText(CHECKING_MESSAGE)
         self.detail_view.setPlainText("")
-        self.refresh_button.setEnabled(False)
+        self._diagnostics = None
+        for button in (self.refresh_button, self.copy_button, self.install_button):
+            button.setEnabled(False)
 
         self._thread = QThread()
         self._worker = _DiagnosticsWorker()
-        self._worker.moveToThread(self._thread)
-        self._thread.started.connect(self._worker.run)
+        # A lambda runs in the thread its sender is in when it is connected, so
+        # these come before moveToThread: they touch widgets.
         self._worker.succeeded.connect(lambda diag: self._on_succeeded(my_request, diag))
         self._worker.failed.connect(lambda msg: self._on_failed(my_request, msg))
+        self._worker.moveToThread(self._thread)
+        self._thread.started.connect(self._worker.run)
+        for signal in (self._worker.succeeded, self._worker.failed):
+            # Direct: the thread ends by itself even when the dialog is gone.
+            signal.connect(self._thread.quit, Qt.ConnectionType.DirectConnection)
         self._worker.succeeded.connect(self._teardown_thread)
         self._worker.failed.connect(self._teardown_thread)
         self._thread.start()
@@ -159,6 +168,8 @@ class OcrDiagnosticsDialog(QDialog):
         if not self._closed:
             try:
                 self.refresh_button.setEnabled(True)
+                self.install_button.setEnabled(True)
+                self.copy_button.setEnabled(self._diagnostics is not None)
             except RuntimeError:
                 # the underlying Qt widget was already destroyed between the
                 # closed-check above and this call - never fatal here.
@@ -169,7 +180,9 @@ class OcrDiagnosticsDialog(QDialog):
             return  # stale result, or the dialog is gone - ignore silently
         self._diagnostics = diagnostics
         self.message_label.setText(diagnostics.readiness_message)
-        self.detail_view.setPlainText("\n".join(diagnostics.detail_lines))
+        installed = [self._install_summary, ""] if self._install_summary else []
+        self._install_summary = ""
+        self.detail_view.setPlainText("\n".join(installed + diagnostics.detail_lines))
 
     def _on_failed(self, request_id: int, message: str) -> None:
         if request_id != self._request_id or self._closed:
@@ -180,7 +193,11 @@ class OcrDiagnosticsDialog(QDialog):
     # ------------------------------------------------------------- install
 
     def _confirm_install(self) -> bool:
-        answer = QMessageBox.question(self, "Install OCR", INSTALL_CONFIRMATION)
+        answer = QMessageBox.question(
+            self, "Install OCR", INSTALL_CONFIRMATION,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
         return answer == QMessageBox.StandardButton.Yes
 
     def install(self) -> bool:
@@ -189,6 +206,8 @@ class OcrDiagnosticsDialog(QDialog):
             return False
         if not self._confirm_install():
             return False
+        if self._installing or self._thread is not None or self._closed:
+            return False  # something started while the question was open
         self._installing = True
         for button in (self.install_button, self.refresh_button, self.copy_button):
             button.setEnabled(False)
@@ -220,13 +239,15 @@ class OcrDiagnosticsDialog(QDialog):
         self._installing = False
         if self._closed:
             return
-        for button in (self.install_button, self.refresh_button, self.copy_button):
-            button.setEnabled(True)
+        self.install_button.setEnabled(True)
+        self.refresh_button.setEnabled(True)
+        self.copy_button.setEnabled(self._diagnostics is not None)
         self.message_label.setText(
             "OCR is installed and ready." if result.ok else "OCR installation did not complete."
         )
         self.detail_view.setPlainText(result.summary())
         if result.ok:
+            self._install_summary = result.summary()
             self.refresh()
 
     # -------------------------------------------------------------- other
@@ -245,12 +266,15 @@ class OcrDiagnosticsDialog(QDialog):
         # button (QDialog routes all three through done()): marks the
         # dialog closed so any diagnostics result still in flight is
         # ignored rather than touching widgets that may no longer exist.
-        # The background thread, if still running, is left to finish
-        # naturally - diagnose() touches no Qt objects, so there is nothing
-        # unsafe about letting it complete after the dialog is gone; only
-        # its result is discarded.
+        # The background thread, if still running, is kept elsewhere until it
+        # finishes - diagnose() touches no Qt objects, so it may outlive the
+        # dialog; only its result is discarded.
         if self._installing:
             self.message_label.setText("Installing OCR - please wait until it finishes…")
             return
         self._closed = True
+        if self._thread is not None and self._worker is not None:
+            thread, worker = self._thread, self._worker
+            self._thread = self._worker = None
+            let_finish(thread, worker)
         super().done(result)

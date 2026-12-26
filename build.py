@@ -10,11 +10,15 @@ Two executables are built on purpose:
 
 import subprocess
 import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
 
 
 def run(*args: str) -> int:
     print(f"[build] {' '.join(args)}")
-    return subprocess.run([sys.executable, *args]).returncode
+    script, *options = args
+    return subprocess.run([sys.executable, str(ROOT / script), *options], cwd=str(ROOT)).returncode
 
 
 def main() -> int:

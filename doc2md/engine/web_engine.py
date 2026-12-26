@@ -10,10 +10,24 @@ from pathlib import Path
 from doc2md.core.errors import ConversionError, EngineUnavailableError
 from doc2md.core.encoding import decode_bytes
 from doc2md.core.router import FileKind
-from doc2md.engine.base import BaseEngine
+from doc2md.engine.base import BaseEngine, fence_for
 
 _ALLOWED_HEADINGS = {f"h{i}" for i in range(1, 7)}
-_DROP_TAGS = {"script", "style", "noscript", "template", "iframe", "svg", "form", "nav"}
+_DROP_TAGS = {"script", "style", "noscript", "template", "iframe", "svg", "nav", "select", "datalist"}
+# Tags that stand on lines of their own. Any other tag is part of its sentence.
+_BLOCK_TAGS = _ALLOWED_HEADINGS | {
+    "address", "article", "aside", "blockquote", "body", "center", "dd", "details", "div", "dl", "dt",
+    "fieldset", "figcaption", "figure", "footer", "form", "header", "hr", "html", "li", "main", "ol",
+    "p", "pre", "section", "summary", "table", "tbody", "td", "tfoot", "th", "thead", "tr", "ul",
+}
+
+
+class _Block(str):
+    """Rendered Markdown that stands on its own lines (a plain ``str`` is part of a sentence)."""
+
+
+class _List(_Block):
+    """A list: inside a list item it follows the item's text with no blank line."""
 
 
 class WebEngine(BaseEngine):
@@ -23,11 +37,24 @@ class WebEngine(BaseEngine):
 
     def convert(self, source: Path, options: dict) -> str:
         self.validate_source(source)
-        if source.suffix.lower() == ".eml" or _looks_like_eml(source):
-            return self._convert_eml(source, options)
-        return self._convert_html(source, options)
+        try:
+            if source.suffix.lower() == ".eml" or _looks_like_eml(source):
+                return self._convert_eml(source, options)
+            return self._convert_html(source, options)
+        except RecursionError as exc:
+            raise ConversionError(f"HTML is nested too deeply to convert: {source}") from exc
 
     def _convert_html(self, source: Path, options: dict) -> str:
+        soup = self._soup(decode_bytes(source.read_bytes()))
+        title_tag = soup.find("title")
+        title = title_tag.get_text(strip=True) if title_tag is not None else ""
+        parts = [f"# {title or Path(source).stem}", ""]
+        parts.append(self._render_children(soup.body or soup))
+        return "\n".join(parts).strip() + "\n"
+
+    @staticmethod
+    def _soup(html: str):
+        """*html* parsed, without the tags that hold no content."""
         try:
             from bs4 import BeautifulSoup
         except ImportError as exc:
@@ -35,93 +62,147 @@ class WebEngine(BaseEngine):
                 "HTML backend missing: pip install 'doc2md[docs]' (beautifulsoup4)"
             ) from exc
 
-        raw = source.read_bytes()
-        html = decode_bytes(raw)
+        html = html.replace("\r\n", "\n")
         try:
             soup = BeautifulSoup(html, "lxml")
+        except RecursionError:
+            raise
         except Exception:
             soup = BeautifulSoup(html, "html.parser")
         for tag in soup(_DROP_TAGS):
             tag.decompose()
-        title_tag = soup.find("title")
-        title = title_tag.get_text(strip=True) if title_tag is not None else ""
-        parts = [f"# {title or Path(source).stem}", ""]
-        body = soup.body or soup
-        rendered = self._render_children(body).strip()
-        parts.append(rendered)
-        return "\n".join(parts).strip() + "\n"
+        return soup
 
     def _render_children(self, node) -> str:
-        chunks: list[str] = []
-        for child in node.children:
-            md = self._render_node(child)
-            if md:
-                chunks.append(md)
-        return "\n\n".join(chunks)
+        return self._join(self._collect_children(node))
 
     def _render_node(self, node) -> str:
+        return self._join(self._collect(node))
+
+    def _collect_children(self, node) -> list[str]:
+        return [piece for child in node.children for piece in self._collect(child)]
+
+    @staticmethod
+    def _join(pieces: list[str], tight_lists: bool = False) -> str:
+        """Pieces of a sentence joined as they come, blocks set apart by a blank line."""
+        out = ""
+        inline: list[str] = []
+
+        def add(text: str, separator: str) -> None:
+            nonlocal out
+            if text:
+                out += (separator if out else "") + text
+
+        def flush() -> None:
+            text = re.sub(r" {2,}", " ", "".join(inline)).strip()
+            inline.clear()
+            add(re.sub(r" *\n *", "  \n", text), "\n\n")
+
+        for piece in pieces:
+            if isinstance(piece, _Block):
+                flush()
+                add(piece, "\n" if tight_lists and isinstance(piece, _List) else "\n\n")
+            else:
+                inline.append(piece)
+        flush()
+        return out
+
+    def _collect(self, node) -> list[str]:
+        """*node* as Markdown pieces: ``_Block`` for blocks, plain strings inside a sentence."""
         from bs4 import CData, Comment, Declaration, Doctype, NavigableString, ProcessingInstruction, Tag
 
         if isinstance(node, (Comment, Doctype, Declaration, ProcessingInstruction, CData)):
-            return ""
+            return []
         if isinstance(node, NavigableString):
-            text = re.sub(r"\s+", " ", str(node)).strip()
-            return text
+            return [re.sub(r"\s+", " ", str(node))]
         if not isinstance(node, Tag):
-            return ""
+            return []
         name = node.name.lower()
-        inner = self._render_children(node).strip()
 
-        if name in ("p", "div", "section", "article", "main", "blockquote"):
-            if name == "blockquote":
-                quoted = "\n".join(f"> {ln}" for ln in inner.splitlines()) if inner else ""
-                return quoted
-            return inner
         if name in _ALLOWED_HEADINGS:
-            level = int(name[1])
             text = node.get_text(" ", strip=True)
-            return f"{'#' * level} {text}" if text else ""
+            return [_Block(f"{'#' * int(name[1])} {text}")] if text else []
         if name == "br":
-            return "  \n"
+            return ["\n"]
         if name == "hr":
-            return "---"
+            return [_Block("---")]
         if name in ("ul", "ol"):
-            items = []
-            ordered = name == "ol"
-            for i, li in enumerate(node.find_all("li", recursive=False), start=1):
-                marker = f"{i}." if ordered else "-"
-                item_text = self._render_children(li).strip().replace("\n", " ")
-                if item_text:
-                    items.append(f"{marker} {item_text}")
-            return "\n".join(items)
+            return [_List(self._render_list(node))]
         if name == "table":
-            return self._render_table(node)
-        if name == "a":
-            href = node.get("href") or ""
-            text = node.get_text(" ", strip=True) or href
-            return f"[{text}]({href})" if href else text
+            return [_Block(self._render_table(node))]
+        if name == "pre":
+            text = node.get_text().rstrip()
+            fence = fence_for(text)
+            return [_Block(f"{fence}\n{text}\n{fence}")]
         if name == "img":
             src = node.get("src") or ""
-            alt = node.get("alt") or ""
-            return f"![{alt}]({src})" if src else ""
-        if name in ("strong", "b"):
-            return f"**{inner}**" if inner else ""
-        if name in ("em", "i"):
-            return f"*{inner}*" if inner else ""
+            return [f"![{node.get('alt') or ''}]({src})"] if src else []
         if name == "code":
-            return f"`{inner}`" if inner else ""
-        if name == "pre":
-            return f"```\n{node.get_text().rstrip()}\n```"
-        if name in ("tr", "thead", "tbody", "li", "span", "font", "center"):
-            return inner
-        return inner
+            text = " ".join(node.get_text().split())
+            if "`" in text:
+                return [f"`` {text} ``"]
+            return [f"`{text}`"] if text else []
+
+        pieces = self._collect_children(node)
+        if name == "blockquote":
+            return [_Block("\n".join(f"> {line}".rstrip() for line in self._join(pieces).splitlines()))]
+        if name in _BLOCK_TAGS:
+            return [_Block(self._join(pieces))]
+        if name == "a":
+            return self._link(node, pieces)
+        if name in ("strong", "b"):
+            return self._wrap(pieces, "**", "**")
+        if name in ("em", "i"):
+            return self._wrap(pieces, "*", "*")
+        return pieces  # span, font, unknown tags: their content, in place
+
+    def _link(self, node, pieces: list[str]) -> list[str]:
+        href = node.get("href") or ""
+        if not href:
+            return pieces
+        if any(isinstance(piece, _Block) for piece in pieces):
+            pieces = [node.get_text(" ", strip=True)]
+        return self._wrap(pieces, "[", f"]({href})") if "".join(pieces).strip() else [f"[{href}]({href})"]
+
+    @staticmethod
+    def _wrap(pieces: list[str], opening: str, closing: str) -> list[str]:
+        """Markers around inline *pieces*, with the spaces at the edges left outside."""
+        text = "".join(pieces)
+        body = text.strip()
+        if not body or any(isinstance(piece, _Block) for piece in pieces):
+            return pieces
+        lead = text[: len(text) - len(text.lstrip())]
+        return [lead, f"{opening}{body}{closing}", text[len(text.rstrip()):]]
+
+    def _render_list(self, node) -> str:
+        from bs4 import Tag
+
+        lines: list[str] = []
+        ordered = node.name.lower() == "ol"
+        number = 0
+        indent = "  "
+        for child in node.children:
+            nested = isinstance(child, Tag) and child.name.lower() in ("ul", "ol")
+            pieces = self._collect_children(child) if isinstance(child, Tag) and not nested else self._collect(child)
+            text = self._join(pieces, tight_lists=True)
+            if not text:
+                continue
+            body = text.split("\n")
+            if not nested or not lines:  # a list placed directly in a list belongs to the item before it
+                number += 1
+                marker = f"{number}." if ordered else "-"
+                indent = " " * (len(marker) + 1)
+                lines.append(f"{marker} {body.pop(0)}")
+            lines.extend(f"{indent}{line}" if line else "" for line in body)
+        return "\n".join(lines)
 
     def _render_table(self, table) -> str:
-        rows = table.find_all("tr")
+        # Rows of this table only: a nested table is part of the cell that holds it.
+        rows = [tr for tr in table.find_all("tr") if tr.find_parent("table") is table]
         grid = []
         for tr in rows:
             cells = [" ".join(c.get_text(" ", strip=True).split()).replace("|", "\\|")
-                     for c in tr.find_all(["th", "td"])]
+                     for c in tr.find_all(["th", "td"], recursive=False)]
             if any(cells):
                 grid.append(cells)
         if not grid:
@@ -174,33 +255,33 @@ class WebEngine(BaseEngine):
             return ""
 
     def _extract_body(self, message):
-        body_plain = None
-        body_html = None
         attachments: list[str] = []
-        try:
-            walk_parts = list(message.walk())
-        except Exception:
-            walk_parts = [message]
-        for part in walk_parts:
-            if part.is_multipart():
-                continue
-            filename = part.get_filename()
-            content_type = part.get_content_type()
-            disposition = str(part.get_content_disposition() or "")
-            if filename or disposition == "attachment":
-                attachments.append(filename or f"attachment ({content_type})")
-                continue
-            if content_type == "text/plain" and body_plain is None:
-                body_plain = self._decode_part(part)
-            elif content_type == "text/html" and body_html is None:
-                body_html = self._decode_part(part)
+        texts = self._part_texts(message, attachments)
+        return "\n\n".join(texts) or "_(no textual body found)_", attachments
 
-        if body_plain:
-            return body_plain, attachments
-        if body_html:
-            stripped = self._html_to_text(body_html)
-            return stripped, attachments
-        return "_(no textual body found)_", attachments
+    def _part_texts(self, part, attachments: list[str]) -> list[str]:
+        """The readable texts of *part* in order; attachment names go to *attachments*."""
+        content_type = part.get_content_type()
+        if part.is_multipart():
+            children = part.get_payload()
+            texts = [self._part_texts(child, attachments) for child in children]
+            if content_type != "multipart/alternative":
+                return [text for found in texts for text in found]
+            # The same content several times over: the plain version if it has one.
+            plain = [
+                found for child, found in zip(children, texts) if child.get_content_type() == "text/plain"
+            ]
+            return next((found for found in plain + texts if found), [])
+        filename = part.get_filename()
+        if filename or str(part.get_content_disposition() or "") == "attachment":
+            attachments.append(filename or f"attachment ({content_type})")
+            return []
+        text = ""
+        if content_type == "text/plain":
+            text = self._decode_part(part)
+        elif content_type == "text/html":
+            text = self._html_to_text(self._decode_part(part))
+        return [text.strip()] if text.strip() else []
 
     def _decode_part(self, part) -> str:
         try:
@@ -215,20 +296,13 @@ class WebEngine(BaseEngine):
             raw = part.get_payload(decode=True) or b""
             return decode_bytes(raw)
 
-    @staticmethod
-    def _html_to_text(html: str) -> str:
+    @classmethod
+    def _html_to_text(cls, html: str) -> str:
         try:
-            from bs4 import BeautifulSoup
-
-            soup = BeautifulSoup(html, "html.parser")
-            for tag in soup(["script", "style"]):
-                tag.decompose()
-            lines = []
-            for block in soup.stripped_strings:
-                lines.append(str(block))
-            return "\n\n".join(lines)
-        except ImportError:
+            soup = cls._soup(html)
+        except EngineUnavailableError:
             return re.sub(r"<[^>]+>", "", html)
+        return cls()._render_children(soup.body or soup)
 
 
 def _looks_like_eml(source: Path) -> bool:

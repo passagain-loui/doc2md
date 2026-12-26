@@ -34,12 +34,15 @@ exactly which paths survived.
 from __future__ import annotations
 
 import os
+import re
 import tempfile
 import time
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Literal
+
+from doc2md.core.cleaner import closes_fence, fence_marker
 
 
 class OutputPolicy(str, Enum):
@@ -185,7 +188,14 @@ def _publish_new(tmp: str, dest: Path) -> None:
     if os.name == "nt":
         os.rename(tmp, dest)
         return
-    os.link(tmp, dest)
+    try:
+        os.link(tmp, dest)
+    except FileExistsError:
+        raise
+    except OSError:  # exFAT and some network shares have no hard links
+        os.close(os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        os.replace(tmp, dest)
+        return
     _discard(tmp)
 
 
@@ -389,38 +399,37 @@ def export_markdown(content: str, output_path: Path, format_type: Literal["md", 
         elif format_type == "docx":
             try:
                 from docx import Document
-                from docx.shared import Pt, RGBColor
-                from docx.enum.text import WD_PARAGRAPH_ALIGNMENT
             except ImportError:
                 return False, "python-docx not installed. Install via: pip install 'doc2md[gui]'"
 
             doc = Document()
 
+            marker = None
             for line in content.split("\n"):
                 line = line.rstrip()
-                if not line:
-                    doc.add_paragraph()
+                if marker is not None:
+                    if closes_fence(line, marker):
+                        marker = None
+                    else:
+                        doc.add_paragraph().add_run(line).font.name = "Consolas"
+                    continue
+                marker = fence_marker(line)
+                if marker is not None:
                     continue
 
-                if line.startswith("# "):
-                    p = doc.add_heading(line[2:], level=1)
-                elif line.startswith("## "):
-                    p = doc.add_heading(line[3:], level=2)
-                elif line.startswith("### "):
-                    p = doc.add_heading(line[4:], level=3)
-                elif line.startswith("#### "):
-                    p = doc.add_heading(line[5:], level=4)
-                elif line.startswith("- ") or line.startswith("* "):
-                    p = doc.add_paragraph(line[2:], style="List Bullet")
-                elif line.startswith("  "):
-                    p = doc.add_paragraph(line.lstrip(), style="List Bullet 2")
+                heading = re.match(r"(#{1,6}) +(.*)", line)
+                bullet = re.match(r"(\s*)[-*] +(.*)", line)
+                if heading:
+                    p, text = doc.add_heading("", level=len(heading[1])), heading[2]
+                elif bullet:
+                    p = doc.add_paragraph(style="List Bullet 2" if len(bullet[1]) >= 2 else "List Bullet")
+                    text = bullet[2]
                 else:
-                    p = doc.add_paragraph(line)
-
-                if "**" in line:
-                    for run in p.runs:
-                        if "**" in run.text:
-                            run.bold = True
+                    p, text = doc.add_paragraph(), line.lstrip()
+                # Every second piece is what stood between ** and **.
+                for index, piece in enumerate(re.split(r"\*\*(.+?)\*\*", text)):
+                    if piece:
+                        p.add_run(piece).bold = True if index % 2 else None
 
             # docx has no text-mode "write this string" equivalent - save to
             # a same-directory temp file via python-docx's own writer, then
